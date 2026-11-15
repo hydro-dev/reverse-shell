@@ -171,6 +171,8 @@ export const sshServer = new Server({
                 }
                 if (state.settingsPanel) {
                     state.renderSettingsPanel();
+                } else if (state.listPanel) {
+                    state.renderListPanel();
                 } else if (state.selectedId) {
                     const connInfo = activeConnections.get(state.selectedId);
                     if (connInfo && state.rows && state.cols) {
@@ -391,6 +393,7 @@ export const sshServer = new Server({
 
                     state.selectedId = id;
                     state.settingsPanel = false;
+                    state.listPanel = false;
                     state.commandMode = false;
                     state.commandInputMode = false;
                     state.commandInputBuffer = '';
@@ -440,12 +443,13 @@ export const sshServer = new Server({
                     }
 
                     // SGR mouse reports: ESC [ < button ; column ; row M/m.
-                    // Consume clicks on the protected status row and leave other mouse input
-                    // untouched so a selected remote TUI can still receive it.
+                    // Consume clicks on the protected status row and on list-panel rows,
+                    // and leave other mouse input untouched so a selected remote TUI can
+                    // still receive it.
                     const mousePattern = /\x1b\[<(\d+);(\d+);(\d+)([Mm])/g;
                     let filteredInput = '';
                     let inputOffset = 0;
-                    let consumedStatusMouse = false;
+                    let consumedMouse = false;
                     for (const match of input.matchAll(mousePattern)) {
                         filteredInput += input.slice(inputOffset, match.index);
                         inputOffset = match.index! + match[0].length;
@@ -453,18 +457,25 @@ export const sshServer = new Server({
                         const column = parseInt(match[2]);
                         const row = parseInt(match[3]);
                         const eventType = match[4];
+                        const isLeftPress = eventType === 'M'
+                            && (button & 3) === 0
+                            && (button & 32) === 0
+                            && (button & 64) === 0;
                         if (state.rows && row === state.rows) {
-                            consumedStatusMouse = true;
-                            const isLeftPress = eventType === 'M'
-                                && (button & 3) === 0
-                                && (button & 32) === 0
-                                && (button & 64) === 0;
+                            consumedMouse = true;
                             if (isLeftPress) activatePanelAtColumn(column);
+                        } else if (state.listPanel && state.rows && row < state.rows) {
+                            // List panel covers the content area; click a connection row to switch.
+                            consumedMouse = true;
+                            if (isLeftPress) {
+                                const id = state.getListTargetAtRow(row);
+                                if (id) showConnectionPanel(id);
+                            }
                         } else {
                             filteredInput += match[0];
                         }
                     }
-                    if (consumedStatusMouse) {
+                    if (consumedMouse) {
                         filteredInput += input.slice(inputOffset);
                         if (!filteredInput) return;
                         input = filteredInput;
@@ -576,6 +587,10 @@ export const sshServer = new Server({
                         if (char === 'q' || char === 'd') closeAdminShell();
                         else if (char === '\x1b') {
                             // ESC exits command mode back to the selected connection
+                            if (state.listPanel) {
+                                state.listPanel = false;
+                                stream.write('\x1b[2J');
+                            }
                             if (state.selectedId && activeConnections.has(state.selectedId)) {
                                 state.commandMode = false;
                             }
@@ -614,15 +629,10 @@ export const sshServer = new Server({
                             if (!isNaN(num)) {
                                 showConnectionPanelByNumber(num);
                             } else if (char === 'l') {
-                                stream.write('\r\nActive connections:\r\n');
-                                const conns = visibleConnections(state.account);
-                                conns.forEach(([id, info], idx) => {
-                                    const num = idx + 1;
-                                    const ident = `${info.user || 'unknown'}@${info.os || 'unknown'}`;
-                                    const label = info.alias ? `${info.alias} | ${ident}` : ident;
-                                    stream.write(`${num}: ${label} (${id})\r\n`);
-                                });
-                                stream.write('\r\n');
+                                // Full-screen list panel with clickable rows (switch on click).
+                                state.listPanel = true;
+                                state.renderListPanel();
+                                state.drawBottomBar();
                             }
                         }
                     } else if (state.selectedId) {

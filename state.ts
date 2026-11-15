@@ -102,6 +102,7 @@ type PanelHitArea = {
 export class SSHConnection {
     selectedId: string | null = null;
     settingsPanel: boolean = false;
+    listPanel: boolean = false;
     commandMode: boolean = true;
     commandInputMode: boolean = false;
     commandInputBuffer: string = '';
@@ -117,6 +118,8 @@ export class SSHConnection {
     guestTokenInput: string = '';
     guestTokenError: string = '';
     private panelHitAreas: PanelHitArea[] = [];
+    // Row -> connection id for clickable rows of the list panel ('l').
+    private listHitAreas = new Map<number, string>();
     constructor(public stream: any) { }
 
     renderGuestTokenPrompt() {
@@ -160,9 +163,39 @@ export class SSHConnection {
         ))?.target ?? null;
     }
 
+    getListTargetAtRow(row: number): string | null {
+        return this.listHitAreas.get(row) ?? null;
+    }
+
+    renderListPanel() {
+        if (!this.rows || !this.cols || !this.stream) return;
+        const contentRows = Math.max(1, this.rows - 1);
+        this.listHitAreas = new Map();
+        this.stream.write('\x1b[2J');
+        this.stream.write(`\x1b[1;${contentRows}r`);
+        this.stream.write('\x1b[HActive connections (click a row to switch):');
+        const conns = visibleConnections(this.account);
+        if (conns.length === 0) {
+            this.stream.write('\x1b[2;1H No connections');
+        }
+        conns.forEach(([id, info], idx) => {
+            const row = idx + 2;
+            if (row > contentRows) return;
+            const ident = `${info.user || 'unknown'}@${info.os || 'unknown'}`;
+            const label = info.alias ? `${info.alias} | ${ident}` : ident;
+            const dcTag = info.disconnected ? ' [DC]' : '';
+            const line = ` ${idx + 1}: ${label} (${id})${dcTag}`.slice(0, this.cols).padEnd(this.cols);
+            const active = id === this.selectedId;
+            this.stream.write(`\x1b[${row};1H` + (active ? '\x1b[7m' : '') + line + (active ? '\x1b[0m' : ''));
+            this.listHitAreas.set(row, id);
+        });
+        this.stream.write('\x1b[H');
+    }
+
     showSettingsPanel() {
         this.selectedId = null;
         this.settingsPanel = true;
+        this.listPanel = false;
         this.commandMode = true;
         this.commandInputMode = false;
         this.commandInputBuffer = '';
@@ -235,6 +268,8 @@ export class SSHConnection {
             status = '[Delete? x=confirm]';
         } else if (this.settingsPanel) {
             status = '[Settings]';
+        } else if (this.listPanel) {
+            status = '[Connections]';
         } else if (this.commandMode) {
             status = '[Command Mode]';
         } else if (this.selectedId) {
