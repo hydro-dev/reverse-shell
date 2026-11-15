@@ -4,7 +4,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { homedir } from 'os';
 import { AuthorizedKeysStore } from './authorizedKeys';
-import { activeConnections, activeSSHConnections, resetGuestSessionsForConnection, setAlias, SSHConnection, writeSocketSafe } from './state';
+import { accounts } from './accounts';
+import { activeConnections, activeSSHConnections, resetGuestSessionsForConnection, setAlias, SSHConnection, visibleConnections, writeSocketSafe } from './state';
 import { createShare, lookupShare, revokeSharesForConnection } from './share';
 import { activeTunnels, findAvailablePort, registerTunnel, requestTargetSocket, unregisterTunnel } from './tunnel';
 
@@ -89,6 +90,13 @@ const handleDirectTcpip = (
         });
 };
 
+// Permission gate: root sees everything; other accounts only their configured servers.
+const canAccess = (state: SSHConnection, connId: string): boolean => {
+    if (state.account === 'root') return true;
+    const info = activeConnections.get(connId);
+    return accounts.canAccess(state.account, connId, info?.alias ?? '');
+};
+
 export const sshServer = new Server({
     hostKeys: [fs.readFileSync(privateKeyPath)],
 }, (client) => {
@@ -104,20 +112,26 @@ export const sshServer = new Server({
             state.isGuest = true;
             return ctx.accept();
         }
-        if (!eq(Buffer.from(ctx.username), Buffer.from('user')))
+        if (!eq(Buffer.from(ctx.username), Buffer.from('root'))
+            && !accounts.keysOf(ctx.username).length)
             return ctx.reject();
         switch (ctx.method) {
             case 'password':
                 return ctx.reject();
-            case 'publickey':
-                for (const allowedPubKey of authorizedKeys.current) {
+            case 'publickey': {
+                const allowedKeys = eq(Buffer.from(ctx.username), Buffer.from('root'))
+                    ? authorizedKeys.current
+                    : accounts.keysOf(ctx.username);
+                for (const allowedPubKey of allowedKeys) {
                     if (ctx.key.algo == allowedPubKey.type
                         && eq(ctx.key.data, allowedPubKey.getPublicSSH())
                         && (!ctx.signature || allowedPubKey.verify(ctx.blob!, ctx.signature, ctx.hashAlgo))) {
+                        state.account = ctx.username;
                         return ctx.accept();
                     }
                 }
                 return ctx.reject();
+            }
             default:
                 return ctx.reject();
         }
@@ -126,6 +140,8 @@ export const sshServer = new Server({
     client.on('ready', () => {
         client.on('tcpip', (accept, reject, info) => {
             if (state.isGuest) return reject();
+            const target = resolveConnectionId(info.destIP);
+            if (target && !canAccess(state, target)) return reject();
             handleDirectTcpip(accept, reject, info);
         });
         client.on('session', (accept, reject) => {
@@ -367,6 +383,11 @@ export const sshServer = new Server({
                         state.drawBottomBar();
                         return;
                     }
+                    if (!canAccess(state, id)) {
+                        state.statusMessage = 'Access denied';
+                        state.drawBottomBar();
+                        return;
+                    }
 
                     state.selectedId = id;
                     state.settingsPanel = false;
@@ -393,7 +414,7 @@ export const sshServer = new Server({
                 };
 
                 const showConnectionPanelByNumber = (num: number) => {
-                    const connection = Array.from(activeConnections.entries())[num - 1];
+                    const connection = visibleConnections(state.account)[num - 1];
                     if (!connection) {
                         state.statusMessage = `Invalid connection panel: ${num}`;
                         state.drawBottomBar();
@@ -568,7 +589,7 @@ export const sshServer = new Server({
                             state.showSettingsPanel();
                         } else if (char === 'n' || char === 'p') {
                             // n/p cycle to the next/previous active connection (wraps)
-                            const conns = Array.from(activeConnections.keys());
+                            const conns = visibleConnections(state.account).map(([id]) => id);
                             if (conns.length) {
                                 const cur = state.selectedId ? conns.indexOf(state.selectedId) : -1;
                                 const next = cur === -1
@@ -594,7 +615,7 @@ export const sshServer = new Server({
                                 showConnectionPanelByNumber(num);
                             } else if (char === 'l') {
                                 stream.write('\r\nActive connections:\r\n');
-                                const conns = Array.from(activeConnections.entries());
+                                const conns = visibleConnections(state.account);
                                 conns.forEach(([id, info], idx) => {
                                     const num = idx + 1;
                                     const ident = `${info.user || 'unknown'}@${info.os || 'unknown'}`;

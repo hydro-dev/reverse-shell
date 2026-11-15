@@ -7,6 +7,7 @@ import { get } from 'https';
 import fs from 'fs';
 import path from 'path';
 import type { SharePermission } from './share';
+import { accounts } from './accounts';
 
 const PRIVATE_RE = [
     /^10\./,
@@ -110,6 +111,7 @@ export class SSHConnection {
     rows?: number;
     cols?: number;
     isGuest: boolean = false;
+    account: string = '';
     guestConnectionId: string | null = null;
     guestPermission: SharePermission | null = null;
     guestTokenInput: string = '';
@@ -255,7 +257,7 @@ export class SSHConnection {
             target: { type: 'settings' },
         }];
         let index = 1;
-        activeConnections.forEach((info, id) => {
+        visibleConnections(this.account).forEach(([id, info]) => {
             const isActive = id === this.selectedId;
             const label = info.alias || (info.user && info.os ? `${info.user}@${info.os}` : id);
             const dcTag = info.disconnected ? ' [DC]' : '';
@@ -376,6 +378,14 @@ export class ConnectionInfo {
 
 export const activeConnections = new Map<string, ConnectionInfo>();
 export const activeSSHConnections = new Map<Connection, SSHConnection>();
+
+// Connections an account may see/operate. root (account === 'root') sees all.
+export function visibleConnections(account: string): Array<[string, ConnectionInfo]> {
+    if (account === 'root') return [...activeConnections];
+    if (!account) return [];
+    return [...activeConnections].filter(([id, info]) =>
+        accounts.canAccess(account, id, info.alias));
+}
 
 export const resetGuestSessionsForConnection = (connectionId: string) => {
     activeSSHConnections.forEach((sshState) => {
