@@ -76,9 +76,9 @@ const TunnelApp: React.FC<TunnelAppProps> = ({ client, rows, onQuit, registerCli
             }
             return;
         }
-        if (input === 'j' || key.downArrow) setSelected((s) => Math.min(s + 1, stats.length - 1));
-        if (input === 'k' || key.upArrow) setSelected((s) => Math.max(s - 1, 0));
-        if (input === 'r' && stats.length) startRename(stats[sel].sub);
+        if (key.downArrow) setSelected((s) => Math.min(s + 1, stats.length - 1));
+        if (key.upArrow) setSelected((s) => Math.max(s - 1, 0));
+        if (key.return && stats.length) startRename(stats[sel].sub);
     });
 
     const line = (s: WebTunnelStats) =>
@@ -89,7 +89,7 @@ const TunnelApp: React.FC<TunnelAppProps> = ({ client, rows, onQuit, registerCli
 
     return (
         <Box flexDirection="column">
-            <Text>Tunnels (click URL or press r to rename, j/k select, Ctrl-C quits):</Text>
+            <Text>Tunnels (click URL or press Enter to rename, arrows to select, Ctrl-C quits):</Text>
             {stats.length === 0 && <Text>  (none)</Text>}
             {stats.map((s, i) => (
                 <Text key={s.sub} inverse={i === sel && !edit}>{line(s)}</Text>
