@@ -102,6 +102,7 @@ async function main() {
     const screen: string = shellStream.getScreen();
     assert.ok(screen.includes(`${sub}.tunn.example.com`), `URL missing from tunnel session:\n${screen}`);
     assert.ok(/GET \/ HTTP/.test(screen), `request log missing from tunnel session:\n${screen}`);
+    assert.ok(/in=\d+B/.test(screen) && /out=\d+B/.test(screen), `bandwidth stats missing:\n${screen}`);
     assert.ok(!screen.includes('Command mode'), `management UI leaked into tunnel session:\n${screen}`);
     assert.ok(!screen.includes('Share token'), `guest prompt leaked into tunnel session:\n${screen}`);
 

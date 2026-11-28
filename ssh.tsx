@@ -8,8 +8,8 @@ import { accounts } from './accounts';
 import { activeConnections, activeSSHConnections, resetGuestSessionsForConnection, setAlias, SSHConnection, visibleConnections, writeSocketSafe } from './state';
 import { createShare, lookupShare, revokeSharesForConnection } from './share';
 import { activeTunnels, findAvailablePort, registerTunnel, requestTargetSocket, unregisterTunnel } from './tunnel';
-import { registerWebTunnel, unregisterWebTunnels, webTunnelEvents, webTunnelLogFor, webTunnelUrlsFor } from './webtunnel';
-import { renderTunnelSession, tunnelSessionWantsQuit } from './tunnel-ui';
+import { registerWebTunnel, unregisterWebTunnels, webTunnelEvents, webTunnelLogFor, webTunnelStatsFor } from './webtunnel';
+import { renderTunnelSession, startTunnelSession } from './tunnel-ui';
 
 const SSH_PORT = Number(process.env.SSH_PORT ?? 13336);
 
@@ -139,7 +139,7 @@ export const sshServer = new Server({
         }
     });
 
-    const renderTunnels = () => renderTunnelSession(state, webTunnelUrlsFor(client), webTunnelLogFor(client));
+    const renderTunnels = () => renderTunnelSession(state, webTunnelStatsFor(client), webTunnelLogFor(client));
     webTunnelEvents.on('activity', renderTunnels);
 
     client.on('ready', () => {
@@ -229,18 +229,8 @@ export const sshServer = new Server({
                     state.cols = 80;
                 }
                 if (state.webTunnelMode) {
-                    // localhost.run mode: no management UI, just tunnel URLs + request log.
-                    console.log('[*] Tunnel-only shell session started');
-                    renderTunnels();
-                    stream.on('data', (data: Buffer) => {
-                        // Ctrl-C ends the session (client exit then tears the tunnels down).
-                        if (tunnelSessionWantsQuit(data)) {
-                            try { stream.close(); } catch {}
-                            try { stream.end(); } catch {}
-                        }
-                    });
-                    stream.on('close', () => { state.stream = null; });
-                    stream.on('error', () => { try { stream.destroy(); } catch {} });
+                    // localhost.run mode: interactive tunnel screen (URLs, stats, rename).
+                    startTunnelSession(state, stream, client);
                     return;
                 }
                 if (state.isGuest) {

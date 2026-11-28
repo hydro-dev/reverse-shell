@@ -27,6 +27,18 @@ export interface WebTunnelEntry {
     sub: string;
     bindAddr: string;
     bindPort: number;
+    activeConns: number;
+    bytesIn: number;
+    bytesOut: number;
+}
+
+export interface WebTunnelStats {
+    sub: string;
+    url: string;
+    bindPort: number;
+    activeConns: number;
+    bytesIn: number;
+    bytesOut: number;
 }
 
 const entries = new Map<string, WebTunnelEntry>();
@@ -36,6 +48,18 @@ const logs = new WeakMap<ForwardClient, string[]>();
 // Emits (client) whenever a tunnel is added/removed or a request is logged, so the
 // owning SSH session screen can re-render.
 export const webTunnelEvents = new EventEmitter();
+
+// Byte/conn counters change on every chunk; re-render at most this often.
+const STATS_EMIT_INTERVAL = 500;
+let lastStatsEmit = 0;
+
+function touchStats(entry: WebTunnelEntry) {
+    const now = Date.now();
+    if (now - lastStatsEmit >= STATS_EMIT_INTERVAL) {
+        lastStatsEmit = now;
+        webTunnelEvents.emit('activity', entry.client);
+    }
+}
 
 function newSubdomain(): string {
     let sub = '';
@@ -79,7 +103,7 @@ export function registerWebTunnel(client: ForwardClient, bindAddr: string, bindP
     }
     let sub = newSubdomain();
     while (entries.has(sub)) sub = newSubdomain();
-    entries.set(sub, { client, sub, bindAddr, bindPort });
+    entries.set(sub, { client, sub, bindAddr, bindPort, activeConns: 0, bytesIn: 0, bytesOut: 0 });
     console.log(`[web] ${webTunnelUrl(sub)} -> ssh client localhost:${bindPort}`);
     webTunnelEvents.emit('activity', client);
     return sub;
@@ -103,6 +127,26 @@ export function webTunnelUrlsFor(client: ForwardClient): string[] {
     return [...entries.values()]
         .filter((e) => e.client === client)
         .map((e) => `${webTunnelUrl(e.sub)} -> localhost:${e.bindPort}`);
+}
+
+export function webTunnelStatsFor(client: ForwardClient): WebTunnelStats[] {
+    return [...entries.values()]
+        .filter((e) => e.client === client)
+        .map((e) => ({ sub: e.sub, url: webTunnelUrl(e.sub), bindPort: e.bindPort, activeConns: e.activeConns, bytesIn: e.bytesIn, bytesOut: e.bytesOut }));
+}
+
+// Point a tunnel at a new subdomain (click-to-rename in the session UI).
+export function renameWebTunnel(oldSub: string, newSub: string): string | Error {
+    const e = entries.get(oldSub);
+    if (!e) return new Error('no such tunnel');
+    if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(newSub)) return new Error('invalid: a-z 0-9 - only');
+    if (entries.has(newSub)) return new Error('name already taken');
+    entries.delete(oldSub);
+    e.sub = newSub;
+    entries.set(newSub, e);
+    console.log(`[web] ${webTunnelUrl(oldSub)} renamed to ${webTunnelUrl(newSub)}`);
+    webTunnelEvents.emit('activity', e.client);
+    return webTunnelUrl(newSub);
 }
 
 const httpRespond = (socket: net.Socket, status: string) => {
@@ -135,9 +179,20 @@ const httpServer = net.createServer((socket) => {
             logLine(entry, head.split('\r\n')[0]);
             socket.resume();
             channel.write(buf);
+            entry.activeConns++;
+            entry.bytesIn += buf.length;
+            touchStats(entry);
+            // Extra data listeners count bytes without disturbing the pipe.
+            socket.on('data', (d: Buffer) => { entry.bytesIn += d.length; touchStats(entry); });
+            channel.on('data', (d: Buffer) => { entry.bytesOut += d.length; touchStats(entry); });
             socket.pipe(channel);
             channel.pipe(socket);
+            let dead = false;
             const die = () => {
+                if (dead) return;
+                dead = true;
+                entry.activeConns--;
+                touchStats(entry);
                 try { socket.destroy(); } catch {}
                 try { channel.end(); } catch {}
             };

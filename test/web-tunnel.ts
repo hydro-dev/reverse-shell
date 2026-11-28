@@ -53,15 +53,34 @@ async function main() {
     assert.match(ok, /^HTTP\/1.1 200/);
     assert.ok(ok.endsWith(`${sub}.tunn.example.com`), `host passthrough failed: ${ok}`);
 
+    // Stats: request bytes counted, conns back to zero after close.
+    const { webTunnelStatsFor, renameWebTunnel } = require('../webtunnel') as typeof import('../webtunnel');
+    const stats = webTunnelStatsFor(fakeClient);
+    assert.equal(stats.length, 1);
+    assert.ok(stats[0].bytesIn > 0, `bytesIn not counted: ${stats[0].bytesIn}`);
+    assert.ok(stats[0].bytesOut > 0, `bytesOut not counted: ${stats[0].bytesOut}`);
+    assert.equal(stats[0].activeConns, 0, `activeConns should be 0 after close, got ${stats[0].activeConns}`);
+
+    // Rename: routing follows the new subdomain, old one 404s, invalid names rejected.
+    assert.equal(renameWebTunnel(sub, 'my-tunnel'), 'https://my-tunnel.tunn.example.com');
+    assert.match(await get('my-tunnel.tunn.example.com'), /^HTTP\/1.1 200/);
+    assert.match(await get(`${sub}.tunn.example.com`), /^HTTP\/1.1 404/);
+    assert.ok(renameWebTunnel('my-tunnel', 'Bad_Name') instanceof Error);
+    const sub2 = registerWebTunnel(fakeClient, '127.0.0.1', backendPort + 1);
+    void sub2;
+    assert.ok(renameWebTunnel(sub2, 'my-tunnel') instanceof Error, 'duplicate name must be rejected');
+    unregisterWebTunnels(fakeClient);
+
     // Same (client, port) re-register is idempotent.
-    assert.equal(registerWebTunnel(fakeClient, "127.0.0.1", backendPort), sub);
+    const sub3 = registerWebTunnel(fakeClient, "127.0.0.1", backendPort);
+    assert.equal(registerWebTunnel(fakeClient, "127.0.0.1", backendPort), sub3);
 
     // Unknown subdomain -> 404.
     assert.match(await get('nosuch.tunn.example.com'), /^HTTP\/1.1 404/);
 
     // Client disconnect drops the route.
     unregisterWebTunnels(fakeClient);
-    assert.match(await get(`${sub}.tunn.example.com`), /^HTTP\/1.1 404/);
+    assert.match(await get(`${sub3}.tunn.example.com`), /^HTTP\/1.1 404/);
 
     // Unreachable backend -> 502 (fake client that never connects).
     const deadPort = await findFreePort();
