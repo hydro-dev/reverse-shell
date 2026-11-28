@@ -89,18 +89,27 @@ async function main() {
     assert.ok(ok.endsWith(`${sub}.tunn.example.com`), `host passthrough failed: ${ok}`);
 
     // Tunnel-only session: shell shows just URLs + request log, no management UI.
-    const screen = await new Promise<string>((resolve, reject) => {
+    // One shell at a time (openssh never opens two interactive shells per connection);
+    // reuse the same stream for the Ctrl-C test after the screen assertions.
+    const shellStream = await new Promise<any>((resolve, reject) => {
         conn.shell({ rows: 30, cols: 100 }, (err, stream) => {
             if (err) return reject(err);
             let out = '';
             stream.on('data', (d: Buffer) => { out += d.toString(); });
-            setTimeout(() => resolve(out), 500);
+            setTimeout(() => resolve({ stream, getScreen: () => out }), 500);
         });
     });
+    const screen: string = shellStream.getScreen();
     assert.ok(screen.includes(`${sub}.tunn.example.com`), `URL missing from tunnel session:\n${screen}`);
     assert.ok(/GET \/ HTTP/.test(screen), `request log missing from tunnel session:\n${screen}`);
     assert.ok(!screen.includes('Command mode'), `management UI leaked into tunnel session:\n${screen}`);
     assert.ok(!screen.includes('Share token'), `guest prompt leaked into tunnel session:\n${screen}`);
+
+    // Ctrl-C in the tunnel session closes the shell.
+    await new Promise<void>((resolve) => {
+        shellStream.stream.on('close', resolve);
+        shellStream.stream.write('\x03');
+    });
 
     conn.end();
     await new Promise((r) => setTimeout(r, 200));

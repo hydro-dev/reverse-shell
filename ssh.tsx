@@ -231,7 +231,13 @@ export const sshServer = new Server({
                     // localhost.run mode: no management UI, just tunnel URLs + request log.
                     console.log('[*] Tunnel-only shell session started');
                     renderTunnels();
-                    stream.on('data', () => { });
+                    stream.on('data', (data: Buffer) => {
+                        // Ctrl-C ends the session (client exit then tears the tunnels down).
+                        if (data.includes('')) {
+                            try { stream.close(); } catch {}
+                            try { stream.end(); } catch {}
+                        }
+                    });
                     stream.on('close', () => { state.stream = null; });
                     stream.on('error', () => { try { stream.destroy(); } catch {} });
                     return;
