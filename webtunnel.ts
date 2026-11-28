@@ -1,9 +1,10 @@
 import * as net from 'net';
 import { randomBytes } from 'crypto';
+import { EventEmitter } from 'events';
 
 // localhost.run-style HTTP entry: Caddy terminates TLS for *.DOMAIN and proxies plain
 // HTTP here; we route by the first label of the Host header to an ssh -R forward.
-// The connection is then raw byte-piped to a direct-tcpip channel, so HTTP/1.1,
+// The connection is then raw byte-piped to a forwarded-tcpip channel, so HTTP/1.1,
 // websockets and upgrades all work without parsing them.
 
 export const WEB_TUNNEL_PORT = process.env.WEB_TUNNEL_PORT ? parseInt(process.env.WEB_TUNNEL_PORT, 10) : 13338;
@@ -23,11 +24,18 @@ const SUB_MAX_BYTE = Math.floor(256 / SUB_ALPHABET.length) * SUB_ALPHABET.length
 
 export interface WebTunnelEntry {
     client: ForwardClient;
+    sub: string;
     bindAddr: string;
     bindPort: number;
 }
 
 const entries = new Map<string, WebTunnelEntry>();
+const LOG_LIMIT = 200;
+const logs = new WeakMap<ForwardClient, string[]>();
+
+// Emits (client) whenever a tunnel is added/removed or a request is logged, so the
+// owning SSH session screen can re-render.
+export const webTunnelEvents = new EventEmitter();
 
 function newSubdomain(): string {
     let sub = '';
@@ -45,6 +53,25 @@ export function webTunnelUrl(sub: string): string {
     return `https://${sub}.${WEB_TUNNEL_DOMAIN}`;
 }
 
+function logFor(client: ForwardClient): string[] {
+    let arr = logs.get(client);
+    if (!arr) logs.set(client, (arr = []));
+    return arr;
+}
+
+function logLine(entry: WebTunnelEntry, text: string) {
+    const line = `${new Date().toISOString().slice(11, 19)} ${entry.sub} ${text}`;
+    console.log(`[web] ${line}`);
+    const arr = logFor(entry.client);
+    arr.push(line);
+    if (arr.length > LOG_LIMIT) arr.shift();
+    webTunnelEvents.emit('activity', entry.client);
+}
+
+export function webTunnelLogFor(client: ForwardClient): string[] {
+    return [...logFor(client)];
+}
+
 export function registerWebTunnel(client: ForwardClient, bindAddr: string, bindPort: number): string {
     // Re-registering the same (client, addr, port) (e.g. client retry) keeps one subdomain.
     for (const [sub, e] of entries) {
@@ -52,8 +79,9 @@ export function registerWebTunnel(client: ForwardClient, bindAddr: string, bindP
     }
     let sub = newSubdomain();
     while (entries.has(sub)) sub = newSubdomain();
-    entries.set(sub, { client, bindAddr, bindPort });
+    entries.set(sub, { client, sub, bindAddr, bindPort });
     console.log(`[web] ${webTunnelUrl(sub)} -> ssh client localhost:${bindPort}`);
+    webTunnelEvents.emit('activity', client);
     return sub;
 }
 
@@ -64,10 +92,17 @@ export function unregisterWebTunnels(client: ForwardClient, bindPort?: number) {
             console.log(`[web] removed ${webTunnelUrl(sub)}`);
         }
     }
+    webTunnelEvents.emit('activity', client);
 }
 
 export function webTunnelSubdomains(): string[] {
     return [...entries.keys()];
+}
+
+export function webTunnelUrlsFor(client: ForwardClient): string[] {
+    return [...entries.values()]
+        .filter((e) => e.client === client)
+        .map((e) => `${webTunnelUrl(e.sub)} -> localhost:${e.bindPort}`);
 }
 
 const httpRespond = (socket: net.Socket, status: string) => {
@@ -85,7 +120,8 @@ const httpServer = net.createServer((socket) => {
         }
         socket.off('data', onData);
         socket.pause();
-        const host = /host:\s*([^\r\n]+)/i.exec(buf.subarray(0, headEnd).toString('binary'))?.[1] ?? '';
+        const head = buf.subarray(0, headEnd).toString('binary');
+        const host = /host:\s*([^\r\n]+)/i.exec(head)?.[1] ?? '';
         const entry = entries.get(host.trim().toLowerCase().split('.')[0]);
         if (!entry) return httpRespond(socket, '404 Not Found');
 
@@ -96,6 +132,7 @@ const httpServer = net.createServer((socket) => {
                 console.log(`[web] forwardOut failed: ${(err as any)?.message ?? 'no channel'}`);
                 return httpRespond(socket, '502 Bad Gateway');
             }
+            logLine(entry, head.split('\r\n')[0]);
             socket.resume();
             channel.write(buf);
             socket.pipe(channel);

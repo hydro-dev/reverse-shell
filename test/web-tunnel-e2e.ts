@@ -88,6 +88,20 @@ async function main() {
     assert.match(ok, /^HTTP\/1.1 200/);
     assert.ok(ok.endsWith(`${sub}.tunn.example.com`), `host passthrough failed: ${ok}`);
 
+    // Tunnel-only session: shell shows just URLs + request log, no management UI.
+    const screen = await new Promise<string>((resolve, reject) => {
+        conn.shell({ rows: 30, cols: 100 }, (err, stream) => {
+            if (err) return reject(err);
+            let out = '';
+            stream.on('data', (d: Buffer) => { out += d.toString(); });
+            setTimeout(() => resolve(out), 500);
+        });
+    });
+    assert.ok(screen.includes(`${sub}.tunn.example.com`), `URL missing from tunnel session:\n${screen}`);
+    assert.ok(/GET \/ HTTP/.test(screen), `request log missing from tunnel session:\n${screen}`);
+    assert.ok(!screen.includes('Command mode'), `management UI leaked into tunnel session:\n${screen}`);
+    assert.ok(!screen.includes('Share token'), `guest prompt leaked into tunnel session:\n${screen}`);
+
     conn.end();
     await new Promise((r) => setTimeout(r, 200));
     assert.equal(webTunnelSubdomains().length, 0, 'routes not cleaned on disconnect');

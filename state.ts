@@ -113,6 +113,9 @@ export class SSHConnection {
     cols?: number;
     isGuest: boolean = false;
     account: string = '';
+    // localhost.run mode: this SSH connection came to forward ports (ssh -R), so the
+    // session shows only tunnel URLs and request logs — no management UI.
+    webTunnelMode: boolean = false;
     guestConnectionId: string | null = null;
     guestPermission: SharePermission | null = null;
     guestTokenInput: string = '';
@@ -121,6 +124,17 @@ export class SSHConnection {
     // Row -> connection id for clickable rows of the list panel ('l').
     private listHitAreas = new Map<number, string>();
     constructor(public stream: any) { }
+
+    renderWebTunnels(urls: string[], logLines: string[]) {
+        if (!this.stream) return;
+        const width = this.cols ?? 80;
+        const rows = this.rows ?? 24;
+        const out: string[] = ['Tunnels for this session:', ...urls.map((u) => `  ${u}`), '', 'Requests:'];
+        const logStart = Math.max(0, logLines.length - (rows - out.length - 2));
+        out.push(...logLines.slice(logStart).map((l) => `  ${l}`.slice(0, width)));
+        this.stream.write('\x1b[2J\x1b[H\x1b[r');
+        this.stream.write(out.join('\r\n') + '\r\n');
+    }
 
     renderGuestTokenPrompt() {
         if (!this.stream) return;

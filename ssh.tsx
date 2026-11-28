@@ -8,7 +8,7 @@ import { accounts } from './accounts';
 import { activeConnections, activeSSHConnections, resetGuestSessionsForConnection, setAlias, SSHConnection, visibleConnections, writeSocketSafe } from './state';
 import { createShare, lookupShare, revokeSharesForConnection } from './share';
 import { activeTunnels, findAvailablePort, registerTunnel, requestTargetSocket, unregisterTunnel } from './tunnel';
-import { registerWebTunnel, unregisterWebTunnels, webTunnelUrl } from './webtunnel';
+import { registerWebTunnel, unregisterWebTunnels, webTunnelEvents, webTunnelLogFor, webTunnelUrlsFor } from './webtunnel';
 
 const SSH_PORT = Number(process.env.SSH_PORT ?? 13336);
 
@@ -138,6 +138,9 @@ export const sshServer = new Server({
         }
     });
 
+    const renderTunnels = () => state.renderWebTunnels(webTunnelUrlsFor(client), webTunnelLogFor(client));
+    webTunnelEvents.on('activity', renderTunnels);
+
     client.on('ready', () => {
         // ssh -R: remote port forwarding. bindPort is only an ID matching the
         // direct-tcpip target — public routing goes through the subdomain, so the
@@ -153,13 +156,15 @@ export const sshServer = new Server({
                     return reject();
                 }
                 accept();
-                const sub = registerWebTunnel(client, (info as any).bindAddr ?? '127.0.0.1', bindPort);
-                state.stream?.write(`\r\n[web] ${webTunnelUrl(sub)} -> localhost:${bindPort}\r\n`);
+                registerWebTunnel(client, (info as any).bindAddr ?? '127.0.0.1', bindPort);
+                state.webTunnelMode = true;
+                renderTunnels();
                 return;
             }
             if (name === 'cancel-tcpip-forward') {
                 accept();
                 unregisterWebTunnels(client, (info as any).bindPort);
+                renderTunnels();
                 return;
             }
             reject();
@@ -185,6 +190,10 @@ export const sshServer = new Server({
                 accept?.();
                 state.rows = info.rows;
                 state.cols = info.cols;
+                if (state.webTunnelMode) {
+                    renderTunnels();
+                    return;
+                }
                 if (state.isGuest) {
                     if (state.guestConnectionId) {
                         const connInfo = activeConnections.get(state.guestConnectionId);
@@ -217,6 +226,15 @@ export const sshServer = new Server({
                 if (!state.rows) {
                     state.rows = 24;
                     state.cols = 80;
+                }
+                if (state.webTunnelMode) {
+                    // localhost.run mode: no management UI, just tunnel URLs + request log.
+                    console.log('[*] Tunnel-only shell session started');
+                    renderTunnels();
+                    stream.on('data', () => { });
+                    stream.on('close', () => { state.stream = null; });
+                    stream.on('error', () => { try { stream.destroy(); } catch {} });
+                    return;
                 }
                 if (state.isGuest) {
                     console.log('[*] Guest shell session started');
@@ -681,12 +699,14 @@ export const sshServer = new Server({
 
     client.on('end', () => {
         activeSSHConnections.delete(client);
+        webTunnelEvents.off('activity', renderTunnels);
         unregisterWebTunnels(client);
         console.log(`[-] Admin connection closed from ${clientInfo}`);
     });
 
     client.on('error', (err) => {
         activeSSHConnections.delete(client);
+        webTunnelEvents.off('activity', renderTunnels);
         unregisterWebTunnels(client);
         console.error(`[-] Admin connection error: ${err.message}`);
     })
