@@ -106,6 +106,14 @@ async function main() {
     assert.ok(!screen.includes('Command mode'), `management UI leaked into tunnel session:\n${screen}`);
     assert.ok(!screen.includes('Share token'), `guest prompt leaked into tunnel session:\n${screen}`);
 
+    // Live update: a request arriving while the session is open must reach the screen.
+    await get(`${sub}.tunn.example.com`);
+    await new Promise((r) => setTimeout(r, 1000));
+    assert.ok(
+        (shellStream.getScreen().match(/GET \/ HTTP/g) ?? []).length >= 2,
+        `screen did not update on new request:\n${shellStream.getScreen()}`,
+    );
+
     // Ctrl-C in the tunnel session closes the shell.
     await new Promise<void>((resolve) => {
         shellStream.stream.on('close', resolve);
