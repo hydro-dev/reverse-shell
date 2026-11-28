@@ -1,0 +1,85 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import * as net from 'node:net';
+
+async function findFreePort(): Promise<number> {
+    const server = net.createServer();
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    return address.port;
+}
+
+async function main() {
+    const httpPort = await findFreePort();
+    process.env.WEB_TUNNEL_PORT = String(httpPort);
+    const { registerWebTunnel, unregisterWebTunnels } = require('../webtunnel') as typeof import('../webtunnel');
+
+    // Fake backend representing the ssh -R client's local service.
+    const backendPort = await findFreePort();
+    const backend = net.createServer((s) => {
+        s.on('data', (req: Buffer) => {
+            const host = /host:\s*([^\r\n]+)/i.exec(req.toString('binary'))?.[1] ?? '';
+            s.end(`HTTP/1.1 200 OK\r\nContent-Length: ${host.length}\r\nConnection: close\r\n\r\n${host}`);
+        });
+    });
+    backend.listen(backendPort, '127.0.0.1');
+    await once(backend, 'listening');
+
+    // Fake ssh2 client: forwardOut opens a plain socket to the backend.
+    const fakeClient = {
+        forwardOut(_bindAddr: string, bp: number, _remoteAddr: string, _remotePort: number,
+            cb: (err: Error | undefined, channel: net.Socket) => void) {
+            const sock = net.createConnection(bp, '127.0.0.1', () => cb(undefined, sock));
+            sock.on('error', (e) => cb(e, sock));
+        },
+    };
+
+    const sub = registerWebTunnel(fakeClient, "127.0.0.1", backendPort);
+
+    const get = (host: string) => new Promise<string>((resolve, reject) => {
+        const c = net.createConnection(httpPort, '127.0.0.1');
+        let out = '';
+        c.on('data', (d) => { out += d.toString(); });
+        c.on('error', reject);
+        c.on('close', () => resolve(out));
+        c.write(`GET / HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`);
+    });
+
+    // Routed: backend echoes the Host header it received (unmodified passthrough).
+    const ok = await get(`${sub}.tunn.example.com`);
+    assert.match(ok, /^HTTP\/1.1 200/);
+    assert.ok(ok.endsWith(`${sub}.tunn.example.com`), `host passthrough failed: ${ok}`);
+
+    // Same (client, port) re-register is idempotent.
+    assert.equal(registerWebTunnel(fakeClient, "127.0.0.1", backendPort), sub);
+
+    // Unknown subdomain -> 404.
+    assert.match(await get('nosuch.tunn.example.com'), /^HTTP\/1.1 404/);
+
+    // Client disconnect drops the route.
+    unregisterWebTunnels(fakeClient);
+    assert.match(await get(`${sub}.tunn.example.com`), /^HTTP\/1.1 404/);
+
+    // Unreachable backend -> 502 (fake client that never connects).
+    const deadPort = await findFreePort();
+    const deadClient = {
+        forwardOut(_bindAddr: string, bp: number, _remoteAddr: string, _remotePort: number,
+            cb: (err: Error | undefined, channel: net.Socket) => void) {
+            const sock = net.createConnection(bp, '127.0.0.1');
+            sock.on('error', (e) => cb(e, sock));
+        },
+    };
+    const deadSub = registerWebTunnel(deadClient, '127.0.0.1', deadPort);
+    assert.match(await get(`${deadSub}.tunn.example.com`), /^HTTP\/1.1 502/);
+
+    console.log('web-tunnel: all assertions passed');
+    process.exit(0);
+}
+
+main().catch((e) => {
+    console.error(e);
+    process.exit(1);
+});

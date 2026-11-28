@@ -1,5 +1,6 @@
 import './ssh';
 import './tunnel';
+import './webtunnel';
 
 import * as net from 'net';
 import fs from 'fs';

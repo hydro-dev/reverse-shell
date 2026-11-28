@@ -8,6 +8,7 @@ import { accounts } from './accounts';
 import { activeConnections, activeSSHConnections, resetGuestSessionsForConnection, setAlias, SSHConnection, visibleConnections, writeSocketSafe } from './state';
 import { createShare, lookupShare, revokeSharesForConnection } from './share';
 import { activeTunnels, findAvailablePort, registerTunnel, requestTargetSocket, unregisterTunnel } from './tunnel';
+import { registerWebTunnel, unregisterWebTunnels, webTunnelUrl } from './webtunnel';
 
 const SSH_PORT = Number(process.env.SSH_PORT ?? 13336);
 
@@ -138,6 +139,29 @@ export const sshServer = new Server({
     });
 
     client.on('ready', () => {
+        // ssh -R: remote port forwarding. bindPort is only an ID matching the
+        // direct-tcpip target — public routing goes through the subdomain, so the
+        // port never needs to be (and shouldn't be) reachable on the public IP.
+        client.on('request', (accept, reject, name, info) => {
+            if (state.isGuest) return reject();
+            if (name === 'tcpip-forward') {
+                const bindPort = (info as any).bindPort;
+                if (!Number.isInteger(bindPort) || bindPort < 1) {
+                    // Port 0 (auto-assign) unsupported: the subdomain routing keys on bindPort.
+                    return reject();
+                }
+                accept();
+                const sub = registerWebTunnel(client, (info as any).bindAddr ?? '127.0.0.1', bindPort);
+                state.stream?.write(`\r\n[web] ${webTunnelUrl(sub)} -> localhost:${bindPort}\r\n`);
+                return;
+            }
+            if (name === 'cancel-tcpip-forward') {
+                accept();
+                unregisterWebTunnels(client, (info as any).bindPort);
+                return;
+            }
+            reject();
+        });
         client.on('tcpip', (accept, reject, info) => {
             if (state.isGuest) return reject();
             const target = resolveConnectionId(info.destIP);
@@ -655,11 +679,13 @@ export const sshServer = new Server({
 
     client.on('end', () => {
         activeSSHConnections.delete(client);
+        unregisterWebTunnels(client);
         console.log(`[-] Admin connection closed from ${clientInfo}`);
     });
 
     client.on('error', (err) => {
         activeSSHConnections.delete(client);
+        unregisterWebTunnels(client);
         console.error(`[-] Admin connection error: ${err.message}`);
     })
 });
