@@ -92,6 +92,17 @@ async function main() {
     await new Promise((r) => setTimeout(r, 200));
     assert.equal(webTunnelSubdomains().length, 0, 'routes not cleaned on disconnect');
 
+    // Guest: web tunnels rejected by default, allowed with ALLOW_GUEST_TUNNELS=1.
+    const guestTriesForward = (cb: (ok: boolean) => void) => {
+        const g = new Client();
+        g.on('ready', () => g.forwardIn('127.0.0.1', backendPort, (err) => cb(!err)));
+        g.on('error', () => cb(false));
+        g.connect({ host: '127.0.0.1', port: sshPort, username: 'guest' });
+    };
+    assert.equal(await new Promise<boolean>(guestTriesForward), false, 'guest tunnel must be rejected by default');
+    process.env.ALLOW_GUEST_TUNNELS = '1';
+    assert.equal(await new Promise<boolean>(guestTriesForward), true, 'guest tunnel must be allowed when enabled');
+
     console.log('web-tunnel-e2e: all assertions passed');
     fs.rmSync(home, { recursive: true, force: true });
     process.exit(0);

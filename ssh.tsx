@@ -143,7 +143,9 @@ export const sshServer = new Server({
         // direct-tcpip target — public routing goes through the subdomain, so the
         // port never needs to be (and shouldn't be) reachable on the public IP.
         client.on('request', (accept, reject, name, info) => {
-            if (state.isGuest) return reject();
+            // Guests may create web tunnels only when explicitly enabled via env.
+            const guestTunnelsAllowed = state.isGuest && (process.env.ALLOW_GUEST_TUNNELS === '1' || process.env.ALLOW_GUEST_TUNNELS === 'true');
+            if (state.isGuest && !guestTunnelsAllowed) return reject();
             if (name === 'tcpip-forward') {
                 const bindPort = (info as any).bindPort;
                 if (!Number.isInteger(bindPort) || bindPort < 1) {
