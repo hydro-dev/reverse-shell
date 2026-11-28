@@ -54,12 +54,13 @@ async function main() {
     assert.ok(ok.endsWith(`${sub}.tunn.example.com`), `host passthrough failed: ${ok}`);
 
     // Stats: request bytes counted, conns back to zero after close.
-    const { webTunnelStatsFor, renameWebTunnel } = require('../webtunnel') as typeof import('../webtunnel');
+    const { webTunnelStatsFor, renameWebTunnel, webTunnelLogFor } = require('../webtunnel') as typeof import('../webtunnel');
     const stats = webTunnelStatsFor(fakeClient);
     assert.equal(stats.length, 1);
     assert.ok(stats[0].bytesIn > 0, `bytesIn not counted: ${stats[0].bytesIn}`);
     assert.ok(stats[0].bytesOut > 0, `bytesOut not counted: ${stats[0].bytesOut}`);
     assert.equal(stats[0].activeConns, 0, `activeConns should be 0 after close, got ${stats[0].activeConns}`);
+    assert.match(webTunnelLogFor(fakeClient).join('\n'), /GET \/ HTTP\/1\.1 -> 200/, 'status code missing from request log');
 
     // Rename: routing follows the new subdomain, old one 404s, invalid names rejected.
     assert.equal(renameWebTunnel(sub, 'my-tunnel'), 'https://my-tunnel.tunn.example.com');

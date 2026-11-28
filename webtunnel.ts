@@ -83,12 +83,20 @@ function logFor(client: ForwardClient): string[] {
     return arr;
 }
 
-function logLine(entry: WebTunnelEntry, text: string) {
+function logLine(entry: WebTunnelEntry, text: string): number {
     const line = `${new Date().toISOString().slice(11, 19)} ${entry.sub} ${text}`;
     console.log(`[web] ${line}`);
     const arr = logFor(entry.client);
     arr.push(line);
     if (arr.length > LOG_LIMIT) arr.shift();
+    webTunnelEvents.emit('activity', entry.client);
+    return arr.length - 1;
+}
+
+// Patch an already-logged line (e.g. append the response status code).
+function appendLog(entry: WebTunnelEntry, idx: number, text: string) {
+    const arr = logFor(entry.client);
+    if (arr[idx]) arr[idx] += text;
     webTunnelEvents.emit('activity', entry.client);
 }
 
@@ -176,7 +184,7 @@ const httpServer = net.createServer((socket) => {
                 console.log(`[web] forwardOut failed: ${(err as any)?.message ?? 'no channel'}`);
                 return httpRespond(socket, '502 Bad Gateway');
             }
-            logLine(entry, head.split('\r\n')[0]);
+            const logIdx = logLine(entry, head.split('\r\n')[0]);
             socket.resume();
             channel.write(buf);
             entry.activeConns++;
@@ -184,7 +192,22 @@ const httpServer = net.createServer((socket) => {
             touchStats(entry);
             // Extra data listeners count bytes without disturbing the pipe.
             socket.on('data', (d: Buffer) => { entry.bytesIn += d.length; touchStats(entry); });
-            channel.on('data', (d: Buffer) => { entry.bytesOut += d.length; touchStats(entry); });
+            // Response status lands on the log line once the status line arrives.
+            let respHead = '';
+            let statusDone = false;
+            channel.on('data', (d: Buffer) => {
+                entry.bytesOut += d.length;
+                if (!statusDone) {
+                    respHead += d.toString('binary');
+                    const nl = respHead.indexOf('\r\n');
+                    if (nl !== -1 || respHead.length > 8192) {
+                        statusDone = true;
+                        const code = /^HTTP\/[\d.]+ (\d{3})/.exec(respHead)?.[1];
+                        if (code) appendLog(entry, logIdx, ` -> ${code}`);
+                    }
+                }
+                touchStats(entry);
+            });
             socket.pipe(channel);
             channel.pipe(socket);
             let dead = false;
