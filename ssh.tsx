@@ -8,8 +8,8 @@ import { accounts } from './accounts';
 import { activeConnections, activeSSHConnections, resetGuestSessionsForConnection, setAlias, SSHConnection, visibleConnections, writeSocketSafe } from './state';
 import { createShare, lookupShare, revokeSharesForConnection } from './share';
 import { activeTunnels, findAvailablePort, registerTunnel, requestTargetSocket, unregisterTunnel } from './tunnel';
-import { registerWebTunnel, unregisterWebTunnels, webTunnelEvents, webTunnelLogFor, webTunnelStatsFor } from './webtunnel';
-import { renderTunnelSession, startTunnelSession } from './tunnel-ui';
+import { registerWebTunnel, unregisterWebTunnels } from './webtunnel';
+import { resizeTunnelSession, startTunnelSession } from './tunnel-ui';
 
 const SSH_PORT = Number(process.env.SSH_PORT ?? 13336);
 
@@ -139,9 +139,6 @@ export const sshServer = new Server({
         }
     });
 
-    const renderTunnels = () => renderTunnelSession(state, webTunnelStatsFor(client), webTunnelLogFor(client));
-    webTunnelEvents.on('activity', renderTunnels);
-
     client.on('ready', () => {
         // ssh -R: remote port forwarding. bindPort is only an ID matching the
         // direct-tcpip target — public routing goes through the subdomain, so the
@@ -159,13 +156,11 @@ export const sshServer = new Server({
                 accept();
                 registerWebTunnel(client, (info as any).bindAddr ?? '127.0.0.1', bindPort);
                 state.webTunnelMode = true;
-                renderTunnels();
                 return;
             }
             if (name === 'cancel-tcpip-forward') {
                 accept();
                 unregisterWebTunnels(client, (info as any).bindPort);
-                renderTunnels();
                 return;
             }
             reject();
@@ -192,7 +187,7 @@ export const sshServer = new Server({
                 state.rows = info.rows;
                 state.cols = info.cols;
                 if (state.webTunnelMode) {
-                    renderTunnels();
+                    resizeTunnelSession(state, info.rows, info.cols);
                     return;
                 }
                 if (state.isGuest) {
@@ -696,14 +691,12 @@ export const sshServer = new Server({
 
     client.on('end', () => {
         activeSSHConnections.delete(client);
-        webTunnelEvents.off('activity', renderTunnels);
         unregisterWebTunnels(client);
         console.log(`[-] Admin connection closed from ${clientInfo}`);
     });
 
     client.on('error', (err) => {
         activeSSHConnections.delete(client);
-        webTunnelEvents.off('activity', renderTunnels);
         unregisterWebTunnels(client);
         console.error(`[-] Admin connection error: ${err.message}`);
     })
