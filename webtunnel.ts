@@ -16,7 +16,7 @@ export const WEB_TUNNEL_DOMAIN = process.env.WEB_TUNNEL_DOMAIN ?? 'tunn.example.
 // request exactly, so we store what the client sent.
 export interface ForwardClient {
     forwardOut(boundAddr: string, boundPort: number, remoteAddr: string, remotePort: number,
-        cb: (err: Error | undefined, channel: net.Socket) => void): void;
+        cb: (err?: Error, channel?: any) => void): unknown;
 }
 
 const SUB_ALPHABET = '23456789abcdefghjkmnpqrstuvwxyz';

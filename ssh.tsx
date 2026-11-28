@@ -9,6 +9,7 @@ import { activeConnections, activeSSHConnections, resetGuestSessionsForConnectio
 import { createShare, lookupShare, revokeSharesForConnection } from './share';
 import { activeTunnels, findAvailablePort, registerTunnel, requestTargetSocket, unregisterTunnel } from './tunnel';
 import { registerWebTunnel, unregisterWebTunnels, webTunnelEvents, webTunnelLogFor, webTunnelUrlsFor } from './webtunnel';
+import { renderTunnelSession, tunnelSessionWantsQuit } from './tunnel-ui';
 
 const SSH_PORT = Number(process.env.SSH_PORT ?? 13336);
 
@@ -138,7 +139,7 @@ export const sshServer = new Server({
         }
     });
 
-    const renderTunnels = () => state.renderWebTunnels(webTunnelUrlsFor(client), webTunnelLogFor(client));
+    const renderTunnels = () => renderTunnelSession(state, webTunnelUrlsFor(client), webTunnelLogFor(client));
     webTunnelEvents.on('activity', renderTunnels);
 
     client.on('ready', () => {
@@ -233,7 +234,7 @@ export const sshServer = new Server({
                     renderTunnels();
                     stream.on('data', (data: Buffer) => {
                         // Ctrl-C ends the session (client exit then tears the tunnels down).
-                        if (data.includes('')) {
+                        if (tunnelSessionWantsQuit(data)) {
                             try { stream.close(); } catch {}
                             try { stream.end(); } catch {}
                         }
