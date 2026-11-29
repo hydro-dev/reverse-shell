@@ -97,13 +97,13 @@ const TunnelApp: React.FC<TunnelAppProps> = ({ client, dims, onQuit, registerCli
             {stats.map((s, i) => (
                 <Text key={s.sub} inverse={i === sel && !edit}>{line(s)}</Text>
             ))}
-            <Text> </Text>
+            <Text>{' '}</Text>
             <Text>Requests:</Text>
             {logTail.map((l, i) => <Text key={i}>{`  ${l}`}</Text>)}
             {edit && (
                 <Box flexDirection="column">
                     <Text>{`Rename to: ${edit.buffer || ''}_`}</Text>
-                    {edit.error && <Text>{edit.error}</Text>}
+                    {edit.error ? <Text>{edit.error}</Text> : null}
                 </Box>
             )}
         </Box>

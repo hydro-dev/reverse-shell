@@ -25,9 +25,11 @@ backend = subprocess.Popen([sys.executable, '-m', 'http.server', '8080', '--bind
 
 key = os.path.join(home, '.ssh', 'id_rsa')
 
-COLS, ROWS = 50, 20
+COLS, ROWS = 160, 40
 pid, fd = pty.fork()
 if pid == 0:
+    import fcntl as _f, termios as _t, struct as _st
+    _f.ioctl(0, _t.TIOCSWINSZ, _st.pack('HHHH', ROWS, COLS, 0, 0))
     os.environ['HOME'] = home  # known_hosts etc. in temp
     os.execvp('ssh', ['ssh', '-tt', '-i', key,
                       '-p', '24002', '-o', 'StrictHostKeyChecking=no',
@@ -75,11 +77,21 @@ while True:
 print('server log tail:', srv2.decode('utf-8', 'replace')[-600:])
 
 # resize the pty narrower and confirm Ink re-wraps
-fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', ROWS, 30, 0, 0))
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 160, 0, 0))
 import signal
 os.kill(pid, signal.SIGWINCH)
 drain(2)
-os.write(fd, b'\x03')  # ctrl-c
+import signal
+os.kill(pid, signal.SIGWINCH)
+drain(2)
+# press Enter to trigger rename edit
+os.write(fd, b'\r')
+drain(1)
+os.write(fd, b'abc')          # type a rename
+drain(1)
+print('--- after typing ---')
+print(out.decode('utf-8','replace')[-600:])
+os.write(fd, b'\x03')  # ctrl-c from inside edit state
 drain(2)
 try: os.close(fd)
 except OSError: pass
