@@ -6,9 +6,9 @@ import os, pty, sys, time, select, subprocess, tempfile, re
 home = tempfile.mkdtemp(prefix='rs-vis-')
 os.environ['HOME'] = home
 os.environ['SERVER_PUBLIC_IP'] = '127.0.0.1'
-os.environ['TUNNEL_PORT'] = str(24001)
-os.environ['SSH_PORT'] = str(24002)
-os.environ['WEB_TUNNEL_PORT'] = str(24003)
+os.environ['TUNNEL_PORT'] = str(24201)
+os.environ['SSH_PORT'] = str(24202)
+os.environ['WEB_TUNNEL_PORT'] = str(24203)
 server = subprocess.Popen(['node', '-r', '@hydrooj/register', 'server.ts'],
                           cwd='/root/reverse-shell',
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -32,7 +32,7 @@ if pid == 0:
     _f.ioctl(0, _t.TIOCSWINSZ, _st.pack('HHHH', ROWS, COLS, 0, 0))
     os.environ['HOME'] = home  # known_hosts etc. in temp
     os.execvp('ssh', ['ssh', '-tt', '-i', key,
-                      '-p', '24002', '-o', 'StrictHostKeyChecking=no',
+                      '-p', '24202', '-o', 'StrictHostKeyChecking=no',
                       '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR',
                       '-R', '8080:localhost:8080', 'root@127.0.0.1'])
 
@@ -65,7 +65,7 @@ sub = m.group(1).decode()
 print('subdomain:', sub)
 for _ in range(2):
     r = subprocess.run(['curl', '-s', '-o', '/dev/null', '-w', '%{http_code}',
-                        '-H', f'Host: {sub}.tunn.example.com', 'http://127.0.0.1:24003/'],
+                        '-H', f'Host: {sub}.tunn.example.com', 'http://127.0.0.1:24203/'],
                        capture_output=True, text=True)
     print('curl status:', r.stdout)
 drain(2)
@@ -95,14 +95,17 @@ os.write(fd, b'\x03')  # ctrl-c from inside edit state
 drain(2)
 try: os.close(fd)
 except OSError: pass
-server.terminate(); backend.terminate()
+try: os.kill(pid, 9)
+except ProcessLookupError: pass
+server.kill(); backend.kill()
 server.wait(); backend.wait()
 
 text = out.decode('utf-8', 'replace')
-# strip ANSI for width check
 import re
+# shortcut: text-mode IO translates CRLF, all newline assertions must read binary
+assert not re.search(rb'(?<!\r)\n', out), 'bare LF reached the terminal (staircase bug)'
+open('/tmp/vis-raw.txt', 'wb').write(out)
 plain = re.sub(r'\x1b\[[0-9;<>?]*[a-zA-Z]', '', text)
-open('/tmp/vis-raw.txt', 'w').write(text)
 print('--- last screen (plain, tail) ---')
 for l in plain.split('\r\n')[-25:]:
     print(f'{len(l):3d}|{l}')

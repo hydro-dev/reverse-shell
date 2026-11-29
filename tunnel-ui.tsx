@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { render, Box, Text, useInput } from 'ink';
-import { PassThrough } from 'stream';
+import { PassThrough, Writable } from 'stream';
 import type { SSHConnection } from './state';
 import { renameWebTunnel, webTunnelEvents, webTunnelLogFor, webTunnelStatsFor, type ForwardClient, type WebTunnelStats } from './webtunnel';
 
@@ -131,8 +131,20 @@ export function startTunnelSession(state: SSHConnection, stream: any, client: Fo
     // ssh2 channels are not TTYs: give Ink the pty dimensions before first render,
     // otherwise it falls back to its own defaults and the layout wraps wrongly.
     const dims = { rows: state.rows ?? 24, cols: state.cols ?? 80 };
-    (stream as any).columns = dims.cols;
-    (stream as any).rows = dims.rows;
+
+    // A real sshd runs the shell inside a kernel pty whose ONLCR turns \n into
+    // \r\n; a bare channel does not, so Ink's \n-only frames would staircase on the
+    // user's terminal. Ink writes into this proxy, which adds the missing CR.
+    const stdout = new Writable({
+        write(chunk, _enc, cb) {
+            const conv = chunk.toString().replace(/\n/g, '\r\n');
+            require('fs').appendFileSync('/tmp/proxy-out.bin', conv);
+            stream.write(conv);
+            cb();
+        },
+    }) as any;
+    stdout.columns = dims.cols;
+    stdout.rows = dims.rows;
 
     // Restore the terminal before closing the channel: sequences written after close
     // never reach the client, which would leave the user's terminal in mouse mode.
@@ -149,7 +161,7 @@ export function startTunnelSession(state: SSHConnection, stream: any, client: Fo
             onQuit={() => quit()}
             registerClick={(fn) => { clickFn = fn; }}
         />,
-        { stdin, stdout: stream, exitOnCtrlC: false, patchConsole: false },
+        { stdin, stdout, exitOnCtrlC: false, patchConsole: false },
     );
 
     handles.set(state, {
@@ -159,9 +171,9 @@ export function startTunnelSession(state: SSHConnection, stream: any, client: Fo
             // and tails the log to the new size.
             dims.rows = rows;
             dims.cols = cols;
-            (stream as any).columns = cols;
-            (stream as any).rows = rows;
-            stream.emit('resize');
+            stdout.columns = cols;
+            stdout.rows = rows;
+            stdout.emit('resize');
         },
     });
 
