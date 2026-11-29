@@ -134,11 +134,19 @@ export function startTunnelSession(state: SSHConnection, stream: any, client: Fo
     (stream as any).columns = dims.cols;
     (stream as any).rows = dims.rows;
 
+    // Restore the terminal before closing the channel: sequences written after close
+    // never reach the client, which would leave the user's terminal in mouse mode.
+    const quit = () => {
+        try { stream.write('\x1b[?1000l\x1b[?1006l'); } catch {}
+        try { stream.close(); } catch {}
+        try { stream.end(); } catch {}
+    };
+
     const instance = render(
         <TunnelApp
             client={client}
             dims={dims}
-            onQuit={() => { try { stream.close(); } catch {} try { stream.end(); } catch {} }}
+            onQuit={() => quit()}
             registerClick={(fn) => { clickFn = fn; }}
         />,
         { stdin, stdout: stream, exitOnCtrlC: false, patchConsole: false },
