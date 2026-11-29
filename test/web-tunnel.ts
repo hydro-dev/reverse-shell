@@ -54,13 +54,13 @@ async function main() {
     assert.ok(ok.endsWith(`${sub}.tunn.example.com`), `host passthrough failed: ${ok}`);
 
     // Stats: request bytes counted, conns back to zero after close.
-    const { webTunnelStatsFor, renameWebTunnel, webTunnelLogFor } = require('../webtunnel') as typeof import('../webtunnel');
+    const { webTunnelStatsFor, renameWebTunnel, webTunnelLogFor, formatLogLine } = require('../webtunnel') as typeof import('../webtunnel');
     const stats = webTunnelStatsFor(fakeClient);
     assert.equal(stats.length, 1);
     assert.ok(stats[0].bytesIn > 0, `bytesIn not counted: ${stats[0].bytesIn}`);
     assert.ok(stats[0].bytesOut > 0, `bytesOut not counted: ${stats[0].bytesOut}`);
     assert.equal(stats[0].activeConns, 0, `activeConns should be 0 after close, got ${stats[0].activeConns}`);
-    assert.match(webTunnelLogFor(fakeClient).join('\n'), /GET \/ HTTP\/1\.1 -> 200/, 'status code missing from request log');
+    assert.match(webTunnelLogFor(fakeClient).map(formatLogLine).join('\n'), /GET \/ HTTP\/1\.1 -> 200/, 'status code missing from request log');
 
     // Keep-alive upstream: multiple requests on one connection each get a log line.
     {
@@ -94,7 +94,7 @@ async function main() {
             setTimeout(() => c.write(`GET /b HTTP/1.1\r\nHost: ${kaSub}.tunn.example.com\r\nConnection: close\r\n\r\n`), 200);
         });
         assert.equal((out.match(/HTTP\/1.1 200/g) ?? []).length, 2, `keep-alive upstream responses: ${out}`);
-        const kaLog = webTunnelLogFor(kaClient).join('\n');
+        const kaLog = webTunnelLogFor(kaClient).map(formatLogLine).join('\n');
         assert.match(kaLog, /GET \/a HTTP/, 'first keep-alive request not logged');
         assert.match(kaLog, /GET \/b HTTP/, 'second keep-alive request not logged');
         unregisterWebTunnels(kaClient);

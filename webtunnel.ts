@@ -44,7 +44,16 @@ export interface WebTunnelStats {
 
 const entries = new Map<string, WebTunnelEntry>();
 const LOG_LIMIT = 200;
-const logs = new WeakMap<ForwardClient, string[]>();
+
+// One structured log entry per request; `status` is filled in when the response
+// header arrives. Consumers (console, session UI) format via formatLogLine.
+export interface WebTunnelLogEntry {
+    time: string; // HH:MM:SS
+    sub: string;
+    text: string;
+    status?: string;
+}
+const logs = new WeakMap<ForwardClient, WebTunnelLogEntry[]>();
 
 // Emits (client) whenever a tunnel is added/removed or a request is logged, so the
 // owning SSH session screen can re-render.
@@ -78,33 +87,37 @@ export function webTunnelUrl(sub: string): string {
     return `https://${sub}.${WEB_TUNNEL_DOMAIN}`;
 }
 
-function logFor(client: ForwardClient): string[] {
+function logFor(client: ForwardClient): WebTunnelLogEntry[] {
     let arr = logs.get(client);
     if (!arr) logs.set(client, (arr = []));
     return arr;
 }
 
-function logLine(entry: WebTunnelEntry, text: string): number {
+export function formatLogLine(l: WebTunnelLogEntry): string {
+    return `${l.time} ${l.sub} ${l.text}${l.status ? ` -> ${l.status}` : ''}`;
+}
+
+function logLine(entry: WebTunnelEntry, text: string): WebTunnelLogEntry {
     // Strip control chars: the URL comes from remote visitors and would otherwise
     // inject terminal escape sequences into the operator's TUI / console.
     text = text.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
-    const line = `${new Date().toISOString().slice(11, 19)} ${entry.sub} ${text}`;
-    console.log(`[web] ${line}`);
+    const line: WebTunnelLogEntry = { time: new Date().toISOString().slice(11, 19), sub: entry.sub, text };
+    console.log(`[web] ${formatLogLine(line)}`);
     const arr = logFor(entry.client);
     arr.push(line);
     if (arr.length > LOG_LIMIT) arr.shift();
     webTunnelEvents.emit('activity', entry.client);
-    return arr.length - 1;
+    return line;
 }
 
-// Patch an already-logged line (e.g. append the response status code).
-function appendLog(entry: WebTunnelEntry, idx: number, text: string) {
-    const arr = logFor(entry.client);
-    if (arr[idx]) arr[idx] += text;
+// Attach the response status to its request entry. Holds the object reference,
+// not an index — a LOG_LIMIT shift can no longer make it land on the wrong line.
+function appendLog(entry: WebTunnelEntry, line: WebTunnelLogEntry, status: string) {
+    line.status = status;
     webTunnelEvents.emit('activity', entry.client);
 }
 
-export function webTunnelLogFor(client: ForwardClient): string[] {
+export function webTunnelLogFor(client: ForwardClient): WebTunnelLogEntry[] {
     return [...logFor(client)];
 }
 
@@ -192,15 +205,15 @@ const httpServer = net.createServer((socket) => {
             // (e.g. Caddy) carries many requests over one forwarded channel.
             // http-parser-js is the parser Node's ws/spdy use; it frames bodies
             // correctly where blank-line sniffing desyncs.
-            const pending: number[] = [];
+            const pending: WebTunnelLogEntry[] = [];
             const reqParser = new HTTPParser(HTTPParser.REQUEST);
             reqParser.onHeadersComplete = (info: any) => {
                 pending.push(logLine(entry, `${info.method} ${info.url} HTTP/${info.versionMajor}.${info.versionMinor}`));
             };
             const respParser = new HTTPParser(HTTPParser.RESPONSE);
             respParser.onHeadersComplete = (info: any) => {
-                const idx = pending.shift();
-                if (idx !== undefined) appendLog(entry, idx, ` -> ${info.statusCode}`);
+                const line = pending.shift();
+                if (line) appendLog(entry, line, `${info.statusCode}`);
             };
             const reqFeed = (d: Buffer) => { try { reqParser.execute(d); } catch {} };
             const respFeed = (d: Buffer) => { try { respParser.execute(d); } catch {} };

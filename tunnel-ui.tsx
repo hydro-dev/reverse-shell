@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { render, Box, Text, useInput } from 'ink';
 import { PassThrough, Writable } from 'stream';
 import type { SSHConnection } from './state';
-import { renameWebTunnel, webTunnelEvents, webTunnelLogFor, webTunnelStatsFor, type ForwardClient, type WebTunnelStats } from './webtunnel';
+import { renameWebTunnel, webTunnelEvents, webTunnelLogFor, webTunnelStatsFor, type ForwardClient, type WebTunnelLogEntry, type WebTunnelStats } from './webtunnel';
 
 // Interactive UI for an ssh -R forwarding session (localhost.run-style), built on Ink
 // (React + Yoga flexbox). ssh2 channels are not TTYs, so stdin is a PassThrough tee
@@ -49,7 +49,7 @@ const TunnelApp: React.FC<TunnelAppProps> = ({ client, dims, onQuit, registerCli
     }, []);
 
     const stats = webTunnelStatsFor(client);
-    const logLines = webTunnelLogFor(client);
+    const logEntries = webTunnelLogFor(client);
     const [selected, setSelected] = useState(0);
     const [edit, setEdit] = useState<EditState | null>(null);
     const sel = Math.min(selected, Math.max(0, stats.length - 1));
@@ -95,7 +95,7 @@ const TunnelApp: React.FC<TunnelAppProps> = ({ client, dims, onQuit, registerCli
     const tunnelRows = Math.max(1, stats.length) + (edit ? 1 : 0);
     // Log panel height including its border; content rows are 3 less (border + title).
     const logPanel = Math.max(3, rows - tunnelRows - 5);
-    const logTail = logLines.slice(Math.max(0, logLines.length - (logPanel - 3)));
+    const logTail = logEntries.slice(Math.max(0, logEntries.length - (logPanel - 3)));
 
     const codeColor = (code: string) =>
         code.startsWith('2') || code.startsWith('3') ? 'green'
@@ -138,17 +138,13 @@ const TunnelApp: React.FC<TunnelAppProps> = ({ client, dims, onQuit, registerCli
             <Box flexDirection="column" borderStyle="round" borderColor="gray" paddingLeft={1} paddingRight={1} height={logPanel}>
                 <Text bold dimColor>{' Requests'}</Text>
                 {logTail.length === 0 && <Text dimColor>  (waiting for traffic…)</Text>}
-                {logTail.map((l, i) => {
-                    // Status (" -> 200") is appended by appendLog after the fact.
-                    const m = / -> (\d{3})$/.exec(l);
-                    return (
-                        <Box key={i}>
-                            <Text dimColor>{` ${l.slice(0, 8)} `}</Text>
-                            <Text>{m ? l.slice(9, m.index) : l.slice(9)}</Text>
-                            {m ? <Text color={codeColor(m[1])}>{` → ${m[1]}`}</Text> : null}
-                        </Box>
-                    );
-                })}
+                {logTail.map((l, i) => (
+                    <Box key={i}>
+                        <Text dimColor>{` ${l.time} `}</Text>
+                        <Text>{`${l.sub} ${l.text}`}</Text>
+                        {l.status ? <Text color={codeColor(l.status)}>{` → ${l.status}`}</Text> : null}
+                    </Box>
+                ))}
             </Box>
             <Text dimColor>{' ↑↓ select · Enter/click rename · Ctrl-C quit'}</Text>
         </Box>
