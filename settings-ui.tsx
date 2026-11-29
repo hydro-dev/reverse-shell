@@ -1,12 +1,20 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { Box, Text, useInput } from 'ink';
 import type { SSHConnection } from './state';
 import { mountInk, type InkSession } from './ink-runtime';
+import { activeTunnels } from './tunnel';
+import { webTunnelEvents, webTunnelStatsAll, type WebTunnelStats } from './webtunnel';
 
 // Settings panel rendered with Ink on the shared ssh2-channel runtime,
 // replacing the hand-drawn escape-sequence box in state.ts. Structured as a
 // component tree so future permission-management interactions (forms, lists,
 // validation) compose instead of hand-positioned escape sequences.
+
+const humanBytes = (n: number): string => {
+    if (n < 1024) return `${n}B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)}K`;
+    return `${(n / 1024 / 1024).toFixed(1)}M`;
+};
 
 interface SettingsAppProps {
     account: string;
@@ -16,6 +24,20 @@ interface SettingsAppProps {
 }
 
 const SettingsApp: React.FC<SettingsAppProps> = ({ account, onClose, onQuit, onDigit }) => {
+    // Re-render on tunnel activity so counts/bytes stay live while the panel is open.
+    const [, force] = useState(0);
+    useEffect(() => {
+        // Coalesce activity bursts (one event per request/response) into at most
+        // one render per tick; a busy site would otherwise re-render per request.
+        let timer: NodeJS.Timeout | null = null;
+        const h = () => {
+            if (timer) return;
+            timer = setTimeout(() => { timer = null; force((n) => n + 1); }, 100);
+        };
+        webTunnelEvents.on('activity', h);
+        return () => { webTunnelEvents.off('activity', h); if (timer) clearTimeout(timer); };
+    }, []);
+
     useInput((input, key) => {
         if (key.escape || input === '0') return onClose();
         if (input === 'q' || input === 'd') return onQuit();
@@ -23,14 +45,34 @@ const SettingsApp: React.FC<SettingsAppProps> = ({ account, onClose, onQuit, onD
         // shortcut: future permission-management items (rename, access lists) go here
     });
 
+    const webStats: WebTunnelStats[] = webTunnelStatsAll();
+    const tcpTunnels = [...activeTunnels.values()];
+
     return (
         <Box flexDirection="column">
             <Box flexDirection="column" borderStyle="round" borderColor="cyan" paddingLeft={1} paddingRight={1}>
                 <Text bold color="cyan">{' Settings'}</Text>
                 <Text dimColor>{` account: ${account || 'n/a'}`}</Text>
                 <Text>{' '}</Text>
-                <Text dimColor>{' Reserved for future settings.'}</Text>
-                <Text dimColor>{' No settings are available yet.'}</Text>
+                <Text bold>{' Tunnels'}</Text>
+                {webStats.length === 0 && tcpTunnels.length === 0 && (
+                    <Text dimColor>{'  (no active tunnels)'}</Text>
+                )}
+                {webStats.map((s) => (
+                    <Box key={s.sub}>
+                        <Text>{` web ${s.url} → localhost:${s.bindPort}  conns `}</Text>
+                        <Text color="magenta">{`${s.activeConns}`}</Text>
+                        <Text dimColor>{'  in '}</Text>
+                        <Text color="green">{humanBytes(s.bytesIn)}</Text>
+                        <Text dimColor>{'  out '}</Text>
+                        <Text color="yellow">{humanBytes(s.bytesOut)}</Text>
+                    </Box>
+                ))}
+                {tcpTunnels.map((t) => (
+                    <Box key={`${t.connectionId}:${t.remotePort}`}>
+                        <Text dimColor>{` tcp target:${t.remotePort} → 0.0.0.0:${t.localPort}  (${t.connectionId})`}</Text>
+                    </Box>
+                ))}
                 <Text>{' '}</Text>
                 <Text bold>{' Controls'}</Text>
                 <Text dimColor>{'   Mouse Click a status bar tab'}</Text>

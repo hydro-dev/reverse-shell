@@ -154,10 +154,18 @@ export function webTunnelUrlsFor(client: ForwardClient): string[] {
         .map((e) => `${webTunnelUrl(e.sub)} -> localhost:${e.bindPort}`);
 }
 
+const toStats = (e: WebTunnelEntry): WebTunnelStats =>
+    ({ sub: e.sub, url: webTunnelUrl(e.sub), bindPort: e.bindPort, activeConns: e.activeConns, bytesIn: e.bytesIn, bytesOut: e.bytesOut });
+
 export function webTunnelStatsFor(client: ForwardClient): WebTunnelStats[] {
     return [...entries.values()]
         .filter((e) => e.client === client)
-        .map((e) => ({ sub: e.sub, url: webTunnelUrl(e.sub), bindPort: e.bindPort, activeConns: e.activeConns, bytesIn: e.bytesIn, bytesOut: e.bytesOut }));
+        .map(toStats);
+}
+
+// All web tunnels across every SSH client (settings panel view).
+export function webTunnelStatsAll(): WebTunnelStats[] {
+    return [...entries.values()].map(toStats);
 }
 
 // Point a tunnel at a new subdomain (click-to-rename in the session UI).

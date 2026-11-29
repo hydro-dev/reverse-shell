@@ -5,6 +5,8 @@ import { generateKeyPairSync } from 'crypto';
 import { Client, Server } from 'ssh2';
 import { SSHConnection } from '../state';
 import { startSettingsPanel, stopSettingsSession } from '../settings-ui';
+import { registerWebTunnel } from '../webtunnel';
+import { activeTunnels } from '../tunnel';
 
 const { publicKey, privateKey } = generateKeyPairSync('rsa', {
     modulusLength: 2048,
@@ -27,12 +29,26 @@ async function main() {
     state.rows = 24;
     state.cols = 80;
     state.account = 'alice';
+    // Register one web tunnel and one fake TCP tunnel so the Tunnels block renders.
+    const fakeClient = { _name: 'fake' } as any;
+    registerWebTunnel(fakeClient, '127.0.0.1', 8080);
+    activeTunnels.set('fake-conn:443', {
+        server: null as any, localPort: 10443, connectionId: 'fake-conn', remotePort: 443,
+    });
     startSettingsPanel(state, { onQuit: () => {}, onDigit: () => {} });
     await new Promise((r) => setTimeout(r, 300));
     const flat = stripAnsi(writes.join(''));
     assert.ok(flat.includes('Settings'), 'panel title rendered');
     assert.ok(flat.includes('account: alice'), 'account rendered');
+    assert.ok(/web https:\/\/[a-z0-9]+\.tunn\.example\.com/.test(flat), 'web tunnel row rendered');
+    assert.ok(flat.includes('tcp'), 'tcp tunnel section rendered');
+    assert.ok(flat.includes('10443'), 'tcp tunnel local port rendered');
+    // Activity event (new tunnel registered after mount) re-renders the panel.
+    const sub2 = registerWebTunnel(fakeClient, '127.0.0.1', 9090);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.ok(stripAnsi(writes.join('')).includes(sub2), 'panel re-renders on tunnel activity');
     stopSettingsSession(state);
+    activeTunnels.delete('fake-conn:443');
     assert.ok(!writes.some((w) => w.includes('\x1b[?1002h')), 'no drag-tracking leak');
 
     // 2. e2e over ssh2: run sshServer's session handling with a scripted stream.
