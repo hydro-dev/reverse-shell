@@ -157,6 +157,23 @@ export function renameWebTunnel(oldSub: string, newSub: string): string | Error 
     return webTunnelUrl(newSub);
 }
 
+// shortcut: header-sniffing heuristic, not a parser; request bodies containing
+// \r\n\r\n can desync it (self-corrects on the next well-formed head)
+function makeHeadSplitter(onHead: (head: string) => void) {
+    let rest = '';
+    return (chunk: Buffer) => {
+        rest += chunk.toString('binary');
+        for (;;) {
+            const i = rest.indexOf('\r\n\r\n');
+            if (i === -1) break;
+            const head = rest.slice(0, i);
+            rest = rest.slice(i + 4);
+            onHead(head);
+        }
+        if (rest.length > 64 * 1024) rest = '';
+    };
+}
+
 const httpRespond = (socket: net.Socket, status: string) => {
     socket.end(`HTTP/1.1 ${status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`);
 };
@@ -184,30 +201,27 @@ const httpServer = net.createServer((socket) => {
                 console.log(`[web] forwardOut failed: ${(err as any)?.message ?? 'no channel'}`);
                 return httpRespond(socket, '502 Bad Gateway');
             }
-            const logIdx = logLine(entry, head.split('\r\n')[0]);
+            // Log per HTTP request, not per connection: a keep-alive upstream
+            // (e.g. Caddy) carries many requests over one forwarded channel.
+            const pending: number[] = [];
+            const reqFeed = makeHeadSplitter((h) => {
+                if (!/^[A-Z]+ \S+ HTTP\//.test(h)) return;
+                pending.push(logLine(entry, h.split('\r\n')[0]));
+            });
+            const respFeed = makeHeadSplitter((h) => {
+                const code = /^HTTP\/[\d.]+ (\d{3})/.exec(h)?.[1];
+                const idx = pending.shift();
+                if (code && idx !== undefined) appendLog(entry, idx, ` -> ${code}`);
+            });
             socket.resume();
+            reqFeed(buf);
             channel.write(buf);
             entry.activeConns++;
             entry.bytesIn += buf.length;
             touchStats(entry);
             // Extra data listeners count bytes without disturbing the pipe.
-            socket.on('data', (d: Buffer) => { entry.bytesIn += d.length; touchStats(entry); });
-            // Response status lands on the log line once the status line arrives.
-            let respHead = '';
-            let statusDone = false;
-            channel.on('data', (d: Buffer) => {
-                entry.bytesOut += d.length;
-                if (!statusDone) {
-                    respHead += d.toString('binary');
-                    const nl = respHead.indexOf('\r\n');
-                    if (nl !== -1 || respHead.length > 8192) {
-                        statusDone = true;
-                        const code = /^HTTP\/[\d.]+ (\d{3})/.exec(respHead)?.[1];
-                        if (code) appendLog(entry, logIdx, ` -> ${code}`);
-                    }
-                }
-                touchStats(entry);
-            });
+            socket.on('data', (d: Buffer) => { entry.bytesIn += d.length; reqFeed(d); touchStats(entry); });
+            channel.on('data', (d: Buffer) => { entry.bytesOut += d.length; respFeed(d); touchStats(entry); });
             socket.pipe(channel);
             channel.pipe(socket);
             let dead = false;

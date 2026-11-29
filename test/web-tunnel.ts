@@ -62,6 +62,45 @@ async function main() {
     assert.equal(stats[0].activeConns, 0, `activeConns should be 0 after close, got ${stats[0].activeConns}`);
     assert.match(webTunnelLogFor(fakeClient).join('\n'), /GET \/ HTTP\/1\.1 -> 200/, 'status code missing from request log');
 
+    // Keep-alive upstream: multiple requests on one connection each get a log line.
+    {
+        const kaBackendPort = await findFreePort();
+        const kaBackend = net.createServer((s) => {
+            let n = 0;
+            s.on('data', (req: Buffer) => {
+                const host = /host:\s*([^\r\n]+)/i.exec(req.toString('binary'))?.[1] ?? '';
+                s.write(`HTTP/1.1 200 OK\r\nContent-Length: ${host.length}\r\n\r\n${host}`);
+                n++;
+                if (n >= 2) s.end();
+            });
+        });
+        kaBackend.listen(kaBackendPort, '127.0.0.1');
+        await once(kaBackend, 'listening');
+        const kaClient = {
+            forwardOut(_b: string, bp: number, _r: string, _rp: number,
+                cb: (err: Error | undefined, channel: net.Socket) => void) {
+                const sock = net.createConnection(bp, '127.0.0.1', () => cb(undefined, sock));
+                sock.on('error', (e) => cb(e, sock));
+            },
+        };
+        const kaSub = registerWebTunnel(kaClient, '127.0.0.1', kaBackendPort);
+        const out = await new Promise<string>((resolve, reject) => {
+            const c = net.createConnection(httpPort, '127.0.0.1');
+            let buf = '';
+            c.on('data', (d) => { buf += d.toString(); });
+            c.on('error', reject);
+            c.on('close', () => resolve(buf));
+            c.write(`GET /a HTTP/1.1\r\nHost: ${kaSub}.tunn.example.com\r\n\r\n`);
+            setTimeout(() => c.write(`GET /b HTTP/1.1\r\nHost: ${kaSub}.tunn.example.com\r\nConnection: close\r\n\r\n`), 200);
+        });
+        assert.equal((out.match(/HTTP\/1.1 200/g) ?? []).length, 2, `keep-alive upstream responses: ${out}`);
+        const kaLog = webTunnelLogFor(kaClient).join('\n');
+        assert.match(kaLog, /GET \/a HTTP/, 'first keep-alive request not logged');
+        assert.match(kaLog, /GET \/b HTTP/, 'second keep-alive request not logged');
+        unregisterWebTunnels(kaClient);
+        kaBackend.close();
+    }
+
     // Rename: routing follows the new subdomain, old one 404s, invalid names rejected.
     assert.equal(renameWebTunnel(sub, 'my-tunnel'), 'https://my-tunnel.tunn.example.com');
     assert.match(await get('my-tunnel.tunn.example.com'), /^HTTP\/1.1 200/);
