@@ -1,21 +1,15 @@
 import React, { useEffect, useState } from 'react';
-import { render, Box, Text, useInput } from 'ink';
-import { PassThrough, Writable } from 'stream';
+import { Box, Text, useInput } from 'ink';
 import type { SSHConnection } from './state';
+import { mountInk, setMouseMode } from './ink-runtime';
 import { renameWebTunnel, webTunnelEvents, webTunnelLogFor, webTunnelStatsFor, type ForwardClient, type WebTunnelLogEntry, type WebTunnelStats } from './webtunnel';
 
 // Interactive UI for an ssh -R forwarding session (localhost.run-style), built on Ink
-// (React + Yoga flexbox). ssh2 channels are not TTYs, so stdin is a PassThrough tee
-// with a setRawMode stub; mouse clicks are parsed outside Ink (Ink has no mouse
-// support) and dispatched into the component via a registered callback.
+// (React + Yoga flexbox) on the shared ssh2-channel runtime in ink-runtime.ts.
 
 type EditState = { sub: string; buffer: string; error: string };
 
-interface Handle {
-    refresh(): void;
-    resize(rows: number, cols: number): void;
-}
-const handles = new WeakMap<SSHConnection, Handle>();
+const handles = new WeakMap<SSHConnection, ReturnType<typeof mountInk>>();
 
 const humanBytes = (n: number): string => {
     if (n < 1024) return `${n}B`;
@@ -161,77 +155,32 @@ export function startTunnelSession(state: SSHConnection, stream: any, client: Fo
     const lock = process.env.LOCK_GUEST_TUNNEL_NAMES === '1' || process.env.LOCK_GUEST_TUNNEL_NAMES === 'true';
     const allowRename = !state.isGuest || !lock;
     console.log('[*] Tunnel-only shell session started (Ink)');
-    stream.write('\x1b[?1000h\x1b[?1006h'); // SGR mouse, click-only
+    setMouseMode(stream, true); // SGR mouse, click-only
 
-    const stdin = new PassThrough();
-    (stdin as any).setRawMode = () => {};
-    (stdin as any).isTTY = true;
-    (stdin as any).isRawModeSupported = true;
-    stream.pipe(stdin);
-
-    // Mouse parsing stays outside Ink; clicks dispatch into the component.
+    // The component owns one live callback slot; the runtime's mouse parser calls it.
     let clickFn: (row: number) => void = () => {};
-    const onData = (data: Buffer) => {
-        const m = /\x1b\[<0;(\d+);(\d+)M/.exec(data.toString('binary'));
-        if (m) clickFn(parseInt(m[2], 10));
-    };
-    stream.on('data', onData);
-
-    // ssh2 channels are not TTYs: give Ink the pty dimensions before first render,
-    // otherwise it falls back to its own defaults and the layout wraps wrongly.
-    const dims = { rows: state.rows ?? 24, cols: state.cols ?? 80 };
-
-    // A real sshd runs the shell inside a kernel pty whose ONLCR turns \n into
-    // \r\n; a bare channel does not, so Ink's \n-only frames would staircase on the
-    // user's terminal. Ink writes into this proxy, which adds the missing CR.
-    const stdout = new Writable({
-        write(chunk, _enc, cb) {
-            const conv = chunk.toString().replace(/\n/g, '\r\n');
-            stream.write(conv);
-            cb();
-        },
-    }) as any;
-    stdout.columns = dims.cols;
-    stdout.rows = dims.rows;
-
-    // Restore the terminal before closing the channel: sequences written after close
-    // never reach the client, which would leave the user's terminal in mouse mode.
-    const quit = () => {
-        try { stream.write('\x1b[?1000l\x1b[?1006l'); } catch {}
-        try { stream.close(); } catch {}
-        try { stream.end(); } catch {}
-    };
-
-    const instance = render(
+    const session = mountInk(state, (dims) => (
         <TunnelApp
             client={client}
             dims={dims}
             allowRename={allowRename}
-            onQuit={() => quit()}
+            onQuit={() => {
+                // Restore the terminal before closing the channel: sequences written
+                // after close never reach the client.
+                setMouseMode(stream, false);
+                try { stream.close(); } catch {}
+                try { stream.end(); } catch {}
+            }}
             registerClick={(fn) => { clickFn = fn; }}
-        />,
-        { stdin, stdout, exitOnCtrlC: false, patchConsole: false },
-    );
-
-    handles.set(state, {
-        refresh: () => instance.rerender?.(),
-        resize: (rows, cols) => {
-            // Ink re-measures on stdout 'resize'; update dims so the next render clips
-            // and tails the log to the new size.
-            dims.rows = rows;
-            dims.cols = cols;
-            stdout.columns = cols;
-            stdout.rows = rows;
-            stdout.emit('resize');
-        },
-    });
+        />
+    ), { onMouse: (row) => clickFn(row) });
+    handles.set(state, session);
 
     stream.on('close', () => {
         state.stream = null;
         handles.delete(state);
-        try { stream.unpipe(stdin); } catch {}
-        try { stream.write('\x1b[?1000l\x1b[?1006l'); } catch {}
-        instance.unmount();
+        setMouseMode(stream, false);
+        session.unmount();
     });
     stream.on('error', () => { try { stream.destroy(); } catch {} });
 }

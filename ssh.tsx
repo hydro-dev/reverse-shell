@@ -10,6 +10,7 @@ import { createShare, lookupShare, revokeSharesForConnection } from './share';
 import { activeTunnels, findAvailablePort, registerTunnel, requestTargetSocket, unregisterTunnel } from './tunnel';
 import { registerWebTunnel, unregisterWebTunnels } from './webtunnel';
 import { resizeTunnelSession, startTunnelSession } from './tunnel-ui';
+import { resizeSettingsPanel, startSettingsPanel, stopSettingsSession } from './settings-ui';
 
 const SSH_PORT = Number(process.env.SSH_PORT ?? 13336);
 
@@ -201,7 +202,8 @@ export const sshServer = new Server({
                     return;
                 }
                 if (state.settingsPanel) {
-                    state.renderSettingsPanel();
+                    resizeSettingsPanel(state, info.rows, info.cols);
+                    return;
                 } else if (state.listPanel) {
                     state.renderListPanel();
                 } else if (state.selectedId) {
@@ -428,6 +430,7 @@ export const sshServer = new Server({
                     }
 
                     state.selectedId = id;
+                    stopSettingsSession(state);
                     state.settingsPanel = false;
                     state.listPanel = false;
                     state.commandMode = false;
@@ -462,10 +465,21 @@ export const sshServer = new Server({
                     showConnectionPanel(connection[0]);
                 };
 
+                const openSettings = () => {
+                    state.showSettingsPanel();
+                    startSettingsPanel(state, {
+                        onQuit: closeAdminShell,
+                        onDigit: showConnectionPanelByNumber,
+                    });
+                    // Ink paints the content area; the status row stays hand-drawn
+                    // so tab clicks keep working.
+                    state.drawBottomBar();
+                };
+
                 const activatePanelAtColumn = (column: number) => {
                     const target = state.getPanelAtColumn(column);
                     if (!target) return;
-                    if (target.type === 'settings') state.showSettingsPanel();
+                    if (target.type === 'settings') openSettings();
                     else showConnectionPanel(target.id);
                 };
 
@@ -517,6 +531,11 @@ export const sshServer = new Server({
                         input = filteredInput;
                         inputData = Buffer.from(filteredInput);
                     }
+
+                    // While the Ink settings panel is up, it owns the keyboard
+                    // (its stdin tee receives the same bytes); only the status-row
+                    // mouse handling above still applies.
+                    if (state.settingsPanel) return;
 
                     if (inputData[0] === 2) { // Ctrl+B
                         if (state.tmuxInterceptMode) {
@@ -637,7 +656,7 @@ export const sshServer = new Server({
                             state.commandInputBuffer = '';
                             state.drawBottomBar();
                         } else if (char === '0') {
-                            state.showSettingsPanel();
+                            openSettings();
                         } else if (char === 'n' || char === 'p') {
                             // n/p cycle to the next/previous active connection (wraps)
                             const conns = visibleConnections(state.account).map(([id]) => id);
@@ -681,6 +700,7 @@ export const sshServer = new Server({
                 stream.on('close', () => {
                     state.stream = null;
                     state.selectedId = null;
+                    stopSettingsSession(state);
                     state.settingsPanel = false;
                     console.log('[-] Admin shell session closed');
                 });
