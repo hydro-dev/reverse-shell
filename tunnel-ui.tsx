@@ -52,7 +52,7 @@ const TunnelApp: React.FC<TunnelAppProps> = ({ client, dims, onQuit, registerCli
 
     useEffect(() => {
         registerClick((row) => {
-            const idx = row - 2; // row 1 is the header, one tunnel per row below it
+            const idx = row - 3; // border + title + first tunnel row
             if (idx >= 0 && idx < stats.length && !edit) {
                 setSelected(idx);
                 startRename(stats[idx].sub);
@@ -84,28 +84,62 @@ const TunnelApp: React.FC<TunnelAppProps> = ({ client, dims, onQuit, registerCli
         if (key.return && stats.length) startRename(stats[sel].sub);
     });
 
-    const line = (s: WebTunnelStats) =>
-        `  ${s.url} -> localhost:${s.bindPort}  conns=${s.activeConns} in=${humanBytes(s.bytesIn)} out=${humanBytes(s.bytesOut)}`;
+    // Layout budget: tunnels panel takes what it needs (border 2 + title 1 + rows),
+    // footer 1, the request log gets everything that is left.
+    const tunnelRows = Math.max(1, stats.length) + (edit ? 1 : 0);
+    const logHeight = Math.max(1, rows - (tunnelRows + 3) - 2 - 1 - 1);
+    const logTail = logLines.slice(Math.max(0, logLines.length - logHeight));
 
-    const fixedRows = 2 + stats.length + 1 + (stats.length === 0 ? 1 : 0) + (edit ? 2 : 0) + 1;
-    const logTail = logLines.slice(Math.max(0, logLines.length - Math.max(0, rows - fixedRows)));
+    const codeColor = (code: string) =>
+        code.startsWith('2') || code.startsWith('3') ? 'green'
+            : code.startsWith('4') ? 'yellow'
+                : code.startsWith('5') ? 'red' : 'gray';
 
     return (
-        <Box flexDirection="column">
-            <Text>Tunnels (click URL or press Enter to rename, arrows to select, Ctrl-C quits):</Text>
-            {stats.length === 0 && <Text>  (none)</Text>}
-            {stats.map((s, i) => (
-                <Text key={s.sub} inverse={i === sel && !edit}>{line(s)}</Text>
-            ))}
-            <Text>{' '}</Text>
-            <Text>Requests:</Text>
-            {logTail.map((l, i) => <Text key={i}>{`  ${l}`}</Text>)}
-            {edit && (
-                <Box flexDirection="column">
-                    <Text>{`Rename to: ${edit.buffer || ''}_`}</Text>
-                    {edit.error ? <Text>{edit.error}</Text> : null}
-                </Box>
-            )}
+        <Box flexDirection="column" width={cols}>
+            <Box flexDirection="column" borderStyle="round" borderColor="cyan" paddingLeft={1} paddingRight={1}>
+                <Text bold color="cyan">{' Tunnels'}</Text>
+                {stats.length === 0 && <Text dimColor>  (no forwards on this session)</Text>}
+                {stats.map((s, i) => (
+                    <Box key={s.sub}>
+                        <Text color={i === sel ? 'cyan' : 'gray'}>{i === sel ? '❯ ' : '  '}</Text>
+                        <Text bold underline={i === sel && !edit}>
+                            {`${s.url} `}
+                        </Text>
+                        <Text dimColor>{`→ localhost:${s.bindPort}`}</Text>
+                        <Text>{'  '}</Text>
+                        <Text dimColor>{'conns '}</Text>
+                        <Text color="magenta">{`${s.activeConns}`}</Text>
+                        <Text dimColor>{'  in '}</Text>
+                        <Text color="green">{humanBytes(s.bytesIn)}</Text>
+                        <Text dimColor>{'  out '}</Text>
+                        <Text color="yellow">{humanBytes(s.bytesOut)}</Text>
+                    </Box>
+                ))}
+                {edit && (
+                    <Box>
+                        <Text color="cyan">{'  rename › '}</Text>
+                        <Text>{`${edit.buffer || ''}█`}</Text>
+                        <Text dimColor>{'   (Enter commit · Esc cancel)'}</Text>
+                    </Box>
+                )}
+                {edit?.error ? <Text color="red">{`  ${edit.error}`}</Text> : null}
+            </Box>
+            <Box flexDirection="column" borderStyle="round" borderColor="gray" paddingLeft={1} paddingRight={1} height={logHeight + 2}>
+                <Text bold dimColor>{' Requests'}</Text>
+                {logTail.length === 0 && <Text dimColor>  (waiting for traffic…)</Text>}
+                {logTail.map((l, i) => {
+                    const m = /-> (\d{3})$/.exec(l);
+                    return (
+                        <Box key={i}>
+                            <Text dimColor>{` ${l.slice(0, 8)} `}</Text>
+                            <Text>{l.slice(9).replace(/ -> \d{3}$/, '')}</Text>
+                            {m ? <Text color={codeColor(m[1])}>{` → ${m[1]}`}</Text> : null}
+                        </Box>
+                    );
+                })}
+            </Box>
+            <Text dimColor>{' ↑↓ select · Enter/click rename · Ctrl-C quit'}</Text>
         </Box>
     );
 };

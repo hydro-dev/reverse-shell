@@ -202,16 +202,17 @@ const httpServer = net.createServer((socket) => {
             const reqFeed = (d: Buffer) => { try { reqParser.execute(d); } catch {} };
             const respFeed = (d: Buffer) => { try { respParser.execute(d); } catch {} };
             socket.resume();
-            reqFeed(buf);
+            channel.pipe(socket);
+            socket.pipe(channel);
             channel.write(buf);
             entry.activeConns++;
             entry.bytesIn += buf.length;
             touchStats(entry);
-            // Extra data listeners count bytes without disturbing the pipe.
+            // Tap listeners after pipe: a data listener registered before pipe puts
+            // old-style streams into flowing mode and the pipe never sees the data.
             socket.on('data', (d: Buffer) => { entry.bytesIn += d.length; reqFeed(d); touchStats(entry); });
+            reqFeed(buf);
             channel.on('data', (d: Buffer) => { entry.bytesOut += d.length; respFeed(d); touchStats(entry); });
-            socket.pipe(channel);
-            channel.pipe(socket);
             let dead = false;
             const die = () => {
                 if (dead) return;

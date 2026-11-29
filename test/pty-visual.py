@@ -20,8 +20,11 @@ with open(os.path.join(sshdir, 'authorized_keys'), 'a') as f:
 time.sleep(1.5)
 
 # backend on 8080
-backend = subprocess.Popen([sys.executable, '-m', 'http.server', '8080', '--bind', '127.0.0.1'],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+backend = subprocess.Popen(['node', '-e', '''
+const http = require("http");
+http.createServer((req, res) => { res.writeHead(200, {"content-type": "text/plain", "connection": "close"});
+  res.end("hi " + req.url + " host=" + req.headers.host); }).listen(8080, "127.0.0.1");
+'''], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 key = os.path.join(home, '.ssh', 'id_rsa')
 
@@ -64,7 +67,7 @@ m = re.search(rb'https://([a-z0-9]+)\.tunn\.example\.com', srv_out)
 sub = m.group(1).decode()
 print('subdomain:', sub)
 for _ in range(2):
-    r = subprocess.run(['curl', '-s', '-o', '/dev/null', '-w', '%{http_code}',
+    r = subprocess.run(['curl', '-m', '5', '-s', '-o', '/dev/null', '-w', '%{http_code}',
                         '-H', f'Host: {sub}.tunn.example.com', 'http://127.0.0.1:24203/'],
                        capture_output=True, text=True)
     print('curl status:', r.stdout)
