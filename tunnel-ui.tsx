@@ -28,11 +28,13 @@ interface TunnelAppProps {
     // Live pty dimensions: mutated by resizeTunnelSession, read at each render so
     // Ink's resize-triggered rerenders pick up new sizes (props alone would go stale).
     dims: { rows: number; cols: number };
+    // Guests may rename their tunnels only unless LOCK_GUEST_TUNNEL_NAMES is set.
+    allowRename: boolean;
     onQuit(): void;
     registerClick(fn: (row: number) => void): void;
 }
 
-const TunnelApp: React.FC<TunnelAppProps> = ({ client, dims, onQuit, registerClick }) => {
+const TunnelApp: React.FC<TunnelAppProps> = ({ client, dims, allowRename, onQuit, registerClick }) => {
     const { rows, cols } = dims;
     // Stats/log live in the webtunnel module; re-render on its activity events.
     const [, force] = useState(0);
@@ -54,7 +56,10 @@ const TunnelApp: React.FC<TunnelAppProps> = ({ client, dims, onQuit, registerCli
     const [edit, setEdit] = useState<EditState | null>(null);
     const sel = Math.min(selected, Math.max(0, stats.length - 1));
 
-    const startRename = (sub: string) => setEdit({ sub, buffer: '', error: '' });
+    const startRename = (sub: string) => {
+        if (!allowRename) return;
+        setEdit({ sub, buffer: '', error: '' });
+    };
 
     useEffect(() => {
         registerClick((row) => {
@@ -146,12 +151,15 @@ const TunnelApp: React.FC<TunnelAppProps> = ({ client, dims, onQuit, registerCli
                     </Box>
                 ))}
             </Box>
-            <Text dimColor>{' ↑↓ select · Enter/click rename · Ctrl-C quit'}</Text>
+            <Text dimColor>{allowRename ? ' ↑↓ select · Enter/click rename · Ctrl-C quit' : ' ↑↓ select · Ctrl-C quit'}</Text>
         </Box>
     );
 };
 
 export function startTunnelSession(state: SSHConnection, stream: any, client: ForwardClient) {
+    // Guest tunnel names are locked via env, mirroring ALLOW_GUEST_TUNNELS.
+    const lock = process.env.LOCK_GUEST_TUNNEL_NAMES === '1' || process.env.LOCK_GUEST_TUNNEL_NAMES === 'true';
+    const allowRename = !state.isGuest || !lock;
     console.log('[*] Tunnel-only shell session started (Ink)');
     stream.write('\x1b[?1000h\x1b[?1006h'); // SGR mouse, click-only
 
@@ -198,6 +206,7 @@ export function startTunnelSession(state: SSHConnection, stream: any, client: Fo
         <TunnelApp
             client={client}
             dims={dims}
+            allowRename={allowRename}
             onQuit={() => quit()}
             registerClick={(fn) => { clickFn = fn; }}
         />,
