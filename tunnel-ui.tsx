@@ -37,9 +37,15 @@ const TunnelApp: React.FC<TunnelAppProps> = ({ client, dims, onQuit, registerCli
     // Stats/log live in the webtunnel module; re-render on its activity events.
     const [, force] = useState(0);
     useEffect(() => {
-        const h = () => force((n) => n + 1);
+        // Coalesce activity bursts (one event per request/response) into at most
+        // one render per tick; a busy site would otherwise re-render per request.
+        let timer: NodeJS.Timeout | null = null;
+        const h = () => {
+            if (timer) return;
+            timer = setTimeout(() => { timer = null; force((n) => n + 1); }, 100);
+        };
         webTunnelEvents.on('activity', h);
-        return () => webTunnelEvents.off('activity', h);
+        return () => { webTunnelEvents.off('activity', h); if (timer) clearTimeout(timer); };
     }, []);
 
     const stats = webTunnelStatsFor(client);
@@ -87,8 +93,9 @@ const TunnelApp: React.FC<TunnelAppProps> = ({ client, dims, onQuit, registerCli
     // Layout budget: tunnels panel takes what it needs (border 2 + title 1 + rows),
     // footer 1, the request log gets everything that is left.
     const tunnelRows = Math.max(1, stats.length) + (edit ? 1 : 0);
-    const logHeight = Math.max(1, rows - (tunnelRows + 3) - 2 - 1 - 1);
-    const logTail = logLines.slice(Math.max(0, logLines.length - logHeight));
+    // Log panel height including its border; content rows are 3 less (border + title).
+    const logPanel = Math.max(3, rows - tunnelRows - 5);
+    const logTail = logLines.slice(Math.max(0, logLines.length - (logPanel - 3)));
 
     const codeColor = (code: string) =>
         code.startsWith('2') || code.startsWith('3') ? 'green'
@@ -100,10 +107,12 @@ const TunnelApp: React.FC<TunnelAppProps> = ({ client, dims, onQuit, registerCli
             <Box flexDirection="column" borderStyle="round" borderColor="cyan" paddingLeft={1} paddingRight={1}>
                 <Text bold color="cyan">{' Tunnels'}</Text>
                 {stats.length === 0 && <Text dimColor>  (no forwards on this session)</Text>}
-                {stats.map((s, i) => (
+                {stats.map((s, i) => {
+                    const isSel = i === sel && !edit;
+                    return (
                     <Box key={s.sub}>
-                        <Text color={i === sel ? 'cyan' : 'gray'}>{i === sel ? '❯ ' : '  '}</Text>
-                        <Text bold underline={i === sel && !edit}>
+                        <Text color={isSel ? 'cyan' : 'gray'}>{isSel ? '❯ ' : '  '}</Text>
+                        <Text bold underline={isSel}>
                             {`${s.url} `}
                         </Text>
                         <Text dimColor>{`→ localhost:${s.bindPort}`}</Text>
@@ -115,7 +124,8 @@ const TunnelApp: React.FC<TunnelAppProps> = ({ client, dims, onQuit, registerCli
                         <Text dimColor>{'  out '}</Text>
                         <Text color="yellow">{humanBytes(s.bytesOut)}</Text>
                     </Box>
-                ))}
+                    );
+                })}
                 {edit && (
                     <Box>
                         <Text color="cyan">{'  rename › '}</Text>
@@ -125,15 +135,16 @@ const TunnelApp: React.FC<TunnelAppProps> = ({ client, dims, onQuit, registerCli
                 )}
                 {edit?.error ? <Text color="red">{`  ${edit.error}`}</Text> : null}
             </Box>
-            <Box flexDirection="column" borderStyle="round" borderColor="gray" paddingLeft={1} paddingRight={1} height={logHeight + 2}>
+            <Box flexDirection="column" borderStyle="round" borderColor="gray" paddingLeft={1} paddingRight={1} height={logPanel}>
                 <Text bold dimColor>{' Requests'}</Text>
                 {logTail.length === 0 && <Text dimColor>  (waiting for traffic…)</Text>}
                 {logTail.map((l, i) => {
-                    const m = /-> (\d{3})$/.exec(l);
+                    // Status (" -> 200") is appended by appendLog after the fact.
+                    const m = / -> (\d{3})$/.exec(l);
                     return (
                         <Box key={i}>
                             <Text dimColor>{` ${l.slice(0, 8)} `}</Text>
-                            <Text>{l.slice(9).replace(/ -> \d{3}$/, '')}</Text>
+                            <Text>{m ? l.slice(9, m.index) : l.slice(9)}</Text>
                             {m ? <Text color={codeColor(m[1])}>{` → ${m[1]}`}</Text> : null}
                         </Box>
                     );
@@ -172,7 +183,6 @@ export function startTunnelSession(state: SSHConnection, stream: any, client: Fo
     const stdout = new Writable({
         write(chunk, _enc, cb) {
             const conv = chunk.toString().replace(/\n/g, '\r\n');
-            require('fs').appendFileSync('/tmp/proxy-out.bin', conv);
             stream.write(conv);
             cb();
         },

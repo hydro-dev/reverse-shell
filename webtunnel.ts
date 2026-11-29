@@ -85,6 +85,9 @@ function logFor(client: ForwardClient): string[] {
 }
 
 function logLine(entry: WebTunnelEntry, text: string): number {
+    // Strip control chars: the URL comes from remote visitors and would otherwise
+    // inject terminal escape sequences into the operator's TUI / console.
+    text = text.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
     const line = `${new Date().toISOString().slice(11, 19)} ${entry.sub} ${text}`;
     console.log(`[web] ${line}`);
     const arr = logFor(entry.client);
