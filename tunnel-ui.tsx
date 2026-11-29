@@ -25,12 +25,15 @@ const humanBytes = (n: number): string => {
 
 interface TunnelAppProps {
     client: ForwardClient;
-    rows: number;
+    // Live pty dimensions: mutated by resizeTunnelSession, read at each render so
+    // Ink's resize-triggered rerenders pick up new sizes (props alone would go stale).
+    dims: { rows: number; cols: number };
     onQuit(): void;
     registerClick(fn: (row: number) => void): void;
 }
 
-const TunnelApp: React.FC<TunnelAppProps> = ({ client, rows, onQuit, registerClick }) => {
+const TunnelApp: React.FC<TunnelAppProps> = ({ client, dims, onQuit, registerClick }) => {
+    const { rows, cols } = dims;
     // Stats/log live in the webtunnel module; re-render on its activity events.
     const [, force] = useState(0);
     useEffect(() => {
@@ -125,10 +128,16 @@ export function startTunnelSession(state: SSHConnection, stream: any, client: Fo
     };
     stream.on('data', onData);
 
+    // ssh2 channels are not TTYs: give Ink the pty dimensions before first render,
+    // otherwise it falls back to its own defaults and the layout wraps wrongly.
+    const dims = { rows: state.rows ?? 24, cols: state.cols ?? 80 };
+    (stream as any).columns = dims.cols;
+    (stream as any).rows = dims.rows;
+
     const instance = render(
         <TunnelApp
             client={client}
-            rows={state.rows ?? 24}
+            dims={dims}
             onQuit={() => { try { stream.close(); } catch {} try { stream.end(); } catch {} }}
             registerClick={(fn) => { clickFn = fn; }}
         />,
@@ -138,7 +147,10 @@ export function startTunnelSession(state: SSHConnection, stream: any, client: Fo
     handles.set(state, {
         refresh: () => instance.rerender?.(),
         resize: (rows, cols) => {
-            // Ink re-measures on stdout 'resize'; feed it the pty dimensions.
+            // Ink re-measures on stdout 'resize'; update dims so the next render clips
+            // and tails the log to the new size.
+            dims.rows = rows;
+            dims.cols = cols;
             (stream as any).columns = cols;
             (stream as any).rows = rows;
             stream.emit('resize');
