@@ -1,6 +1,7 @@
 import * as net from 'net';
 import { randomBytes } from 'crypto';
 import { EventEmitter } from 'events';
+import { HTTPParser } from 'http-parser-js';
 
 // localhost.run-style HTTP entry: Caddy terminates TLS for *.DOMAIN and proxies plain
 // HTTP here; we route by the first label of the Host header to an ssh -R forward.
@@ -157,23 +158,6 @@ export function renameWebTunnel(oldSub: string, newSub: string): string | Error 
     return webTunnelUrl(newSub);
 }
 
-// shortcut: header-sniffing heuristic, not a parser; request bodies containing
-// \r\n\r\n can desync it (self-corrects on the next well-formed head)
-function makeHeadSplitter(onHead: (head: string) => void) {
-    let rest = '';
-    return (chunk: Buffer) => {
-        rest += chunk.toString('binary');
-        for (;;) {
-            const i = rest.indexOf('\r\n\r\n');
-            if (i === -1) break;
-            const head = rest.slice(0, i);
-            rest = rest.slice(i + 4);
-            onHead(head);
-        }
-        if (rest.length > 64 * 1024) rest = '';
-    };
-}
-
 const httpRespond = (socket: net.Socket, status: string) => {
     socket.end(`HTTP/1.1 ${status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`);
 };
@@ -203,16 +187,20 @@ const httpServer = net.createServer((socket) => {
             }
             // Log per HTTP request, not per connection: a keep-alive upstream
             // (e.g. Caddy) carries many requests over one forwarded channel.
+            // http-parser-js is the parser Node's ws/spdy use; it frames bodies
+            // correctly where blank-line sniffing desyncs.
             const pending: number[] = [];
-            const reqFeed = makeHeadSplitter((h) => {
-                if (!/^[A-Z]+ \S+ HTTP\//.test(h)) return;
-                pending.push(logLine(entry, h.split('\r\n')[0]));
-            });
-            const respFeed = makeHeadSplitter((h) => {
-                const code = /^HTTP\/[\d.]+ (\d{3})/.exec(h)?.[1];
+            const reqParser = new HTTPParser(HTTPParser.REQUEST);
+            reqParser.onHeadersComplete = (info: any) => {
+                pending.push(logLine(entry, `${info.method} ${info.url} HTTP/${info.versionMajor}.${info.versionMinor}`));
+            };
+            const respParser = new HTTPParser(HTTPParser.RESPONSE);
+            respParser.onHeadersComplete = (info: any) => {
                 const idx = pending.shift();
-                if (code && idx !== undefined) appendLog(entry, idx, ` -> ${code}`);
-            });
+                if (idx !== undefined) appendLog(entry, idx, ` -> ${info.statusCode}`);
+            };
+            const reqFeed = (d: Buffer) => { try { reqParser.execute(d); } catch {} };
+            const respFeed = (d: Buffer) => { try { respParser.execute(d); } catch {} };
             socket.resume();
             reqFeed(buf);
             channel.write(buf);
