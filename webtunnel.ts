@@ -2,6 +2,7 @@ import * as net from 'net';
 import { randomBytes } from 'crypto';
 import { EventEmitter } from 'events';
 import { HTTPParser } from 'http-parser-js';
+import { audit } from './audit';
 
 // localhost.run-style HTTP entry: Caddy terminates TLS for *.DOMAIN and proxies plain
 // HTTP here; we route by the first label of the Host header to an ssh -R forward.
@@ -103,6 +104,7 @@ function logLine(entry: WebTunnelEntry, text: string): WebTunnelLogEntry {
     text = text.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
     const line: WebTunnelLogEntry = { time: new Date().toISOString().slice(11, 19), sub: entry.sub, text };
     console.log(`[web] ${formatLogLine(line)}`);
+    audit('web', 'request', { sub: entry.sub, bindPort: entry.bindPort, text, time: line.time });
     const arr = logFor(entry.client);
     arr.push(line);
     if (arr.length > LOG_LIMIT) arr.shift();
@@ -114,6 +116,7 @@ function logLine(entry: WebTunnelEntry, text: string): WebTunnelLogEntry {
 // not an index — a LOG_LIMIT shift can no longer make it land on the wrong line.
 function appendLog(entry: WebTunnelEntry, line: WebTunnelLogEntry, status: string) {
     line.status = status;
+    audit('web', 'response', { sub: entry.sub, text: line.text, status, time: line.time });
     webTunnelEvents.emit('activity', entry.client);
 }
 
@@ -130,6 +133,7 @@ export function registerWebTunnel(client: ForwardClient, bindAddr: string, bindP
     while (entries.has(sub)) sub = newSubdomain();
     entries.set(sub, { client, sub, bindAddr, bindPort, activeConns: 0, bytesIn: 0, bytesOut: 0 });
     console.log(`[web] ${webTunnelUrl(sub)} -> ssh client localhost:${bindPort}`);
+    audit('web', 'registered', { sub, bindAddr, bindPort });
     webTunnelEvents.emit('activity', client);
     return sub;
 }
@@ -139,6 +143,7 @@ export function unregisterWebTunnels(client: ForwardClient, bindPort?: number) {
         if (e.client === client && (bindPort === undefined || e.bindPort === bindPort)) {
             entries.delete(sub);
             console.log(`[web] removed ${webTunnelUrl(sub)}`);
+            audit('web', 'unregistered', { sub, bindPort: e.bindPort });
         }
     }
     webTunnelEvents.emit('activity', client);
@@ -178,6 +183,7 @@ export function renameWebTunnel(oldSub: string, newSub: string): string | Error 
     e.sub = newSub;
     entries.set(newSub, e);
     console.log(`[web] ${webTunnelUrl(oldSub)} renamed to ${webTunnelUrl(newSub)}`);
+    audit('web', 'renamed', { oldSub, newSub });
     webTunnelEvents.emit('activity', e.client);
     return webTunnelUrl(newSub);
 }

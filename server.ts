@@ -7,6 +7,7 @@ import fs from 'fs';
 import path from 'path';
 import { activeConnections, activeSSHConnections, aliasesByClientId, ConnectionInfo, resetGuestSessionsForConnection, serverIp, writeSocketSafe } from './state';
 import { revokeSharesForConnection } from './share';
+import { audit } from './audit';
 
 // Safety net: a single socket hit by ECONNRESET (or any unprotected stream) must never
 // take the whole daemon down. Sockets below carry their own error listeners; this catches
@@ -90,6 +91,7 @@ function attachSocket(connectionId: string, info: ConnectionInfo, socket: net.So
         if (closed) return;
         closed = true;
         console.log(`[-] Connection closed: ${connectionId}${reason ? ` (${reason})` : ''}`);
+        audit('events', 'connection.closed', { connectionId, reason, user: info.user, os: info.os, clientId: info.clientId });
         const currentInfo = activeConnections.get(connectionId);
         if (currentInfo === info) {
             info.disconnected = true;
@@ -149,6 +151,7 @@ function attachSocket(connectionId: string, info: ConnectionInfo, socket: net.So
         if (info.collectingInfo) return;
         info.terminal.write(data);
         console.log(`[${connectionId}] ${data.toString('hex')}`);
+        audit('shell', 'rx', { connectionId, hex: data.toString('hex') });
         activeSSHConnections.forEach((sshConn) => {
             if ((sshConn.selectedId === connectionId || sshConn.guestConnectionId === connectionId) && sshConn.stream) {
                 sshConn.stream.write(data);
@@ -169,6 +172,7 @@ function attachSocket(connectionId: string, info: ConnectionInfo, socket: net.So
 
 reverseShellServer.on('connection', (socket) => {
     console.log(`[+] New connection from ${socket.remoteAddress}:${socket.remotePort}`);
+    audit('events', 'connection.new', { remoteAddress: socket.remoteAddress, remotePort: socket.remotePort });
 
     // Read first line to determine if this is a HELLO handshake or legacy raw shell
     let headerBuf = Buffer.alloc(0);
@@ -180,6 +184,7 @@ reverseShellServer.on('connection', (socket) => {
         // Legacy raw shell (no python): use this connection directly as a shell
         const connectionId = `${socket.remoteAddress}:${socket.remotePort}`;
         console.log(`[*] Legacy raw shell connection: ${connectionId}`);
+        audit('events', 'connection.legacy', { connectionId });
         const info = new ConnectionInfo(socket, '', '');
         activeConnections.set(connectionId, info);
         attachSocket(connectionId, info, socket);
@@ -244,6 +249,7 @@ reverseShellServer.on('connection', (socket) => {
             const whoami = sanitizeInput(parts[1] ?? '');
             const osName = sanitizeInput(parts.slice(2).join(' '));
             console.log(`[+] HELLO from client_id=${clientId} user=${whoami} os=${osName} tmux=${hasTmux}`);
+            audit('events', 'connection.hello', { clientId, user: whoami, os: osName, tmux: hasTmux, remoteAddress: socket.remoteAddress });
 
             // Clean up ALL legacy connections from same IP
             const remoteIp = normalizeIp(socket.remoteAddress ?? '');
@@ -272,6 +278,7 @@ reverseShellServer.on('connection', (socket) => {
             if (existing) {
                 // A reconnecting client may claim an existing clientId, so shares must not follow it.
                 console.log(`[*] Reconnect: restoring session for ${clientId}`);
+                audit('events', 'connection.reconnect', { clientId, remoteAddress: socket.remoteAddress });
                 revokeSharesForConnection(clientId);
                 resetGuestSessionsForConnection(clientId);
                 destroySocketSafe(existing.socket);

@@ -11,6 +11,7 @@ import { activeTunnels, findAvailablePort, registerTunnel, requestTargetSocket, 
 import { registerWebTunnel, unregisterWebTunnels } from './webtunnel';
 import { resizeTunnelSession, startTunnelSession } from './tunnel-ui';
 import { resizeSettingsPanel, startSettingsPanel, stopSettingsSession } from './settings-ui';
+import { audit } from './audit';
 
 const SSH_PORT = Number(process.env.SSH_PORT ?? 13336);
 
@@ -110,6 +111,7 @@ export const sshServer = new Server({
     activeSSHConnections.set(client, state);
 
     client.on('authentication', (ctx) => {
+        audit('events', 'ssh.auth', { username: ctx.username, method: ctx.method });
         if (eq(Buffer.from(ctx.username), Buffer.from('guest'))) {
             if (ctx.method !== 'none') return ctx.reject();
             state.isGuest = true;
@@ -237,7 +239,10 @@ export const sshServer = new Server({
                         if (state.guestConnectionId) {
                             if (state.guestPermission === 'rw') {
                                 const conn = activeConnections.get(state.guestConnectionId);
-                                if (conn) writeSocketSafe(conn.socket, data);
+                                if (conn) {
+                                    audit('shell', 'tx', { connectionId: state.guestConnectionId, account: 'guest', hex: data.toString('hex') });
+                                    writeSocketSafe(conn.socket, data);
+                                }
                                 else state.resetGuestShare();
                             }
                             return;
@@ -254,10 +259,12 @@ export const sshServer = new Server({
                                 const conn = share && activeConnections.get(share.connectionId);
                                 state.guestTokenInput = '';
                                 if (!share || !conn) {
+                                    audit('events', 'guest.share.denied', {});
                                     state.guestTokenError = 'Invalid share token';
                                     state.renderGuestTokenPrompt();
                                     continue;
                                 }
+                                audit('events', 'guest.share.join', { connectionId: share.connectionId, permission: share.permission });
                                 state.guestTokenError = '';
                                 state.guestConnectionId = share.connectionId;
                                 state.guestPermission = share.permission;
@@ -296,6 +303,7 @@ export const sshServer = new Server({
                 state.drawBottomBar();
 
                 const executeAdminCommand = (cmd: string) => {
+                    audit('events', 'admin.command', { account: state.account, connectionId: state.selectedId, cmd });
                     const parts = cmd.trim().split(/\s+/);
                     switch (parts[0]) {
                         case 'fwd': {
@@ -692,7 +700,10 @@ export const sshServer = new Server({
                         }
                     } else if (state.selectedId) {
                         const conn = activeConnections.get(state.selectedId);
-                        if (conn) writeSocketSafe(conn.socket, inputData);
+                        if (conn) {
+                            audit('shell', 'tx', { connectionId: state.selectedId, account: state.account, hex: inputData.toString('hex') });
+                            writeSocketSafe(conn.socket, inputData);
+                        }
                     }
                 });
 
@@ -713,6 +724,7 @@ export const sshServer = new Server({
         activeSSHConnections.delete(client);
         unregisterWebTunnels(client);
         console.log(`[-] Admin connection closed from ${clientInfo}`);
+        audit('events', 'ssh.closed', { account: state.account, guest: state.isGuest });
     });
 
     client.on('error', (err) => {

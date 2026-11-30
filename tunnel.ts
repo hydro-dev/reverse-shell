@@ -1,5 +1,6 @@
 import * as net from 'net';
 import { activeConnections, serverIp, writeSocketSafe } from './state';
+import { audit } from './audit';
 
 export const TUNNEL_SERVER_PORT = process.env.TUNNEL_PORT ? parseInt(process.env.TUNNEL_PORT, 10) : 13337;
 
@@ -67,6 +68,7 @@ const tunnelServer = net.createServer((targetSocket) => {
         if (remaining.length > 0) targetSocket.unshift(remaining);
 
         console.log(`[tunnel] target registered: ${connectionId}:${remotePort}`);
+        audit('tunnel', 'target.registered', { connectionId, remotePort, remoteAddress: targetSocket.remoteAddress });
         waitingTargetSockets.push({ targetSocket, connectionId, remotePort });
 
         targetSocket.on('close', () => {
@@ -150,6 +152,7 @@ export function registerTunnel(
             // own handler would otherwise crash the daemon.
             localSocket.on('error', () => { try { localSocket.destroy(); } catch {} });
             console.log(`[tunnel] local connection on port ${localPort} for ${connectionId}:${remotePort}`);
+            audit('tunnel', 'local.connection', { connectionId, remotePort, localPort, remoteAddress: localSocket.remoteAddress });
             const tryBridge = (attempts: number) => {
                 const ts = popWaitingSocket(connectionId, remotePort);
                 if (ts) {
@@ -171,6 +174,7 @@ export function registerTunnel(
 
         localServer.listen(localPort, bindHost, () => {
             activeTunnels.set(key, { server: localServer, localPort, connectionId, remotePort });
+            audit('tunnel', 'registered', { connectionId, remotePort, localPort });
             resolve();
         });
 
@@ -184,6 +188,7 @@ export function unregisterTunnel(connectionId: string, remotePort: number) {
     if (!tunnel) return;
     tunnel.server.close();
     activeTunnels.delete(key);
+    audit('tunnel', 'unregistered', { connectionId, remotePort });
     waitingTargetSockets
         .filter((e) => e.connectionId === connectionId && e.remotePort === remotePort)
         .forEach((e) => e.targetSocket.destroy());

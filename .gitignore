@@ -2,3 +2,4 @@ node_modules
 ssh_keys
 .omc
 .yarn
+logs
