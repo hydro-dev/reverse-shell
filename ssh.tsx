@@ -5,12 +5,12 @@ import * as path from 'path';
 import { homedir } from 'os';
 import { AuthorizedKeysStore } from './authorizedKeys';
 import { accounts } from './accounts';
-import { activeConnections, activeSSHConnections, resetGuestSessionsForConnection, setAlias, SSHConnection, visibleConnections, writeSocketSafe } from './state';
-import { createShare, lookupShare, revokeSharesForConnection } from './share';
-import { activeTunnels, findAvailablePort, registerTunnel, requestTargetSocket, unregisterTunnel } from './tunnel';
+import { accessEvents, activeConnections, activeSSHConnections, canAccessTarget, resetGuestSessionsForConnection, setAlias, SSHConnection, visibleConnections, writeSocketSafe } from './state';
+import { createShare, lookupShare, revokeSharesForConnection, revokeUnauthorizedShares } from './share';
+import { activeTunnels, forwardToTarget, registerTunnel, unregisterTunnel, visibleTcpTunnels } from './tunnel';
 import { registerWebTunnel, unregisterWebTunnels } from './webtunnel';
 import { resizeTunnelSession, startTunnelSession } from './tunnel-ui';
-import { resizeSettingsPanel, startSettingsPanel, stopSettingsSession } from './settings-ui';
+import { refreshSettingsPanel, resizeSettingsPanel, startSettingsPanel, stopSettingsSession } from './settings-ui';
 import { audit } from './audit';
 
 const SSH_PORT = Number(process.env.SSH_PORT ?? 13336);
@@ -56,50 +56,30 @@ const resolveConnectionId = (destIP: string): string | null => {
     return null;
 };
 
-// SSH direct-tcpip (ssh -J / ssh -L / ssh -W): bridge the channel to remotePort on the target.
-const handleDirectTcpip = (
-    accept: () => any,
-    reject: () => void,
-    info: { destIP: string; destPort: number; srcIP: string; srcPort: number },
-) => {
-    const connId = resolveConnectionId(info.destIP);
-    if (!connId) {
-        console.log(`[tcpip] no connection for dest ${info.destIP}:${info.destPort}`);
-        try { reject(); } catch {}
-        return;
+accessEvents.on('change', () => {
+    revokeUnauthorizedShares(canAccessTarget);
+    for (const [client, state] of activeSSHConnections) {
+        if (state.isGuest) {
+            const share = state.guestShare;
+            if (share && !canAccessTarget(share.issuer, share.connectionId)) state.resetGuestShare();
+            continue;
+        }
+        if (state.account && !accounts.isEnabled(state.account)) {
+            stopSettingsSession(state);
+            unregisterWebTunnels(client);
+            client.end();
+            continue;
+        }
+        if (state.selectedId && !canAccessTarget(state.account, state.selectedId)) {
+            state.showCommandMode();
+            continue;
+        }
+        if (state.settingsPanel) refreshSettingsPanel(state);
+        if (!state.stream || state.webTunnelMode) continue;
+        if (state.listPanel) state.renderListPanel();
+        state.drawBottomBar();
     }
-    console.log(`[tcpip] direct ${info.srcIP}:${info.srcPort} -> ${info.destIP}:${info.destPort} via ${connId}`);
-    let channel: any;
-    try { channel = accept(); } catch { return; }
-    // Guard the requestTargetSocket window so a channel-level reset can't crash the daemon.
-    channel.on('error', () => { try { channel.close(); } catch {} });
-    requestTargetSocket(connId, info.destPort)
-        .then((targetSocket) => {
-            channel.pipe(targetSocket);
-            targetSocket.pipe(channel);
-            const cleanup = () => {
-                try { targetSocket.destroy(); } catch {}
-                try { channel.end(); } catch {}
-                try { channel.close(); } catch {}
-            };
-            channel.on('close', cleanup);
-            channel.on('error', cleanup);
-            targetSocket.on('close', cleanup);
-            targetSocket.on('error', cleanup);
-        })
-        .catch((e: Error) => {
-            console.log(`[tcpip] failed ${connId}:${info.destPort}: ${e.message}`);
-            try { channel.end(); } catch {}
-            try { channel.close(); } catch {}
-        });
-};
-
-// Permission gate: root sees everything; other accounts only their configured servers.
-const canAccess = (state: SSHConnection, connId: string): boolean => {
-    if (state.account === 'root') return true;
-    const info = activeConnections.get(connId);
-    return accounts.canAccess(state.account, connId, info?.alias ?? '');
-};
+});
 
 export const sshServer = new Server({
     hostKeys: [fs.readFileSync(privateKeyPath)],
@@ -115,6 +95,7 @@ export const sshServer = new Server({
         if (eq(Buffer.from(ctx.username), Buffer.from('guest'))) {
             if (ctx.method !== 'none') return ctx.reject();
             state.isGuest = true;
+            state.account = 'guest';
             return ctx.accept();
         }
         if (!eq(Buffer.from(ctx.username), Buffer.from('root'))
@@ -143,13 +124,14 @@ export const sshServer = new Server({
     });
 
     client.on('ready', () => {
+        if (!state.isGuest && !accounts.isEnabled(state.account)) return client.end();
         // ssh -R: remote port forwarding. bindPort is only an ID matching the
         // direct-tcpip target — public routing goes through the subdomain, so the
         // port never needs to be (and shouldn't be) reachable on the public IP.
         client.on('request', (accept, reject, name, info) => {
             // Guests may create web tunnels only when explicitly enabled via env.
             const guestTunnelsAllowed = state.isGuest && (process.env.ALLOW_GUEST_TUNNELS === '1' || process.env.ALLOW_GUEST_TUNNELS === 'true');
-            if (state.isGuest && !guestTunnelsAllowed) return reject();
+            if (state.isGuest ? !guestTunnelsAllowed : !accounts.isEnabled(state.account)) return reject?.();
             if (name === 'tcpip-forward') {
                 const bindPort = (info as any).bindPort;
                 if (!Number.isInteger(bindPort) || bindPort < 1) {
@@ -157,7 +139,7 @@ export const sshServer = new Server({
                     return reject();
                 }
                 accept();
-                registerWebTunnel(client, (info as any).bindAddr ?? '127.0.0.1', bindPort);
+                registerWebTunnel(client, (info as any).bindAddr ?? '127.0.0.1', bindPort, state.account);
                 state.webTunnelMode = true;
                 return;
             }
@@ -171,10 +153,18 @@ export const sshServer = new Server({
         client.on('tcpip', (accept, reject, info) => {
             if (state.isGuest) return reject();
             const target = resolveConnectionId(info.destIP);
-            if (target && !canAccess(state, target)) return reject();
-            handleDirectTcpip(accept, reject, info);
+            if (!target) {
+                console.log(`[tcpip] no connection for dest ${info.destIP}:${info.destPort}`);
+                return reject();
+            }
+            if (!canAccessTarget(state.account, target)) return reject();
+            console.log(`[tcpip] direct ${info.srcIP}:${info.srcPort} -> ${info.destIP}:${info.destPort} via ${target}`);
+            let channel;
+            try { channel = accept(); } catch { return; }
+            forwardToTarget(channel, state.account, target, info.destPort);
         });
         client.on('session', (accept, reject) => {
+            if (!state.isGuest && !accounts.isEnabled(state.account)) return reject();
             const session = accept();
 
             // 先处理PTY请求
@@ -194,9 +184,9 @@ export const sshServer = new Server({
                     return;
                 }
                 if (state.isGuest) {
-                    if (state.guestConnectionId) {
-                        const connInfo = activeConnections.get(state.guestConnectionId);
-                        if (connInfo) state.renderSharedTerminal(connInfo);
+                    if (state.guestShare) {
+                        const { issuer, connectionId } = state.guestShare;
+                        if (canAccessTarget(issuer, connectionId)) state.renderSharedTerminal(activeConnections.get(connectionId)!);
                         else state.resetGuestShare();
                     } else {
                         state.renderGuestTokenPrompt();
@@ -210,7 +200,7 @@ export const sshServer = new Server({
                     state.renderListPanel();
                 } else if (state.selectedId) {
                     const connInfo = activeConnections.get(state.selectedId);
-                    if (connInfo && state.rows && state.cols) {
+                    if (connInfo && canAccessTarget(state.account, state.selectedId) && state.rows && state.cols) {
                         connInfo.resize(state.rows - 1, state.cols);
                     }
                     state.stream?.write(`\x1b[1;${info.rows - 1}r`);
@@ -236,14 +226,13 @@ export const sshServer = new Server({
                     console.log('[*] Guest shell session started');
                     state.renderGuestTokenPrompt();
                     stream.on('data', (data: Buffer) => {
-                        if (state.guestConnectionId) {
-                            if (state.guestPermission === 'rw') {
-                                const conn = activeConnections.get(state.guestConnectionId);
-                                if (conn) {
-                                    audit('shell', 'tx', { connectionId: state.guestConnectionId, account: 'guest', hex: data.toString('hex') });
-                                    writeSocketSafe(conn.socket, data);
-                                }
-                                else state.resetGuestShare();
+                        if (state.guestShare) {
+                            const { issuer, connectionId, permission } = state.guestShare;
+                            const conn = activeConnections.get(connectionId);
+                            if (!conn || !canAccessTarget(issuer, connectionId)) state.resetGuestShare();
+                            else if (permission === 'rw') {
+                                audit('shell', 'tx', { connectionId, account: 'guest', hex: data.toString('hex') });
+                                writeSocketSafe(conn.socket, data);
                             }
                             return;
                         }
@@ -258,7 +247,7 @@ export const sshServer = new Server({
                                 const share = lookupShare(state.guestTokenInput);
                                 const conn = share && activeConnections.get(share.connectionId);
                                 state.guestTokenInput = '';
-                                if (!share || !conn) {
+                                if (!share || !conn || !canAccessTarget(share.issuer, share.connectionId)) {
                                     audit('events', 'guest.share.denied', {});
                                     state.guestTokenError = 'Invalid share token';
                                     state.renderGuestTokenPrompt();
@@ -266,8 +255,7 @@ export const sshServer = new Server({
                                 }
                                 audit('events', 'guest.share.join', { connectionId: share.connectionId, permission: share.permission });
                                 state.guestTokenError = '';
-                                state.guestConnectionId = share.connectionId;
-                                state.guestPermission = share.permission;
+                                state.guestShare = share;
                                 state.renderSharedTerminal(conn);
                                 return;
                             } else if (char === '\x7f' || char === '\x08') {
@@ -283,7 +271,7 @@ export const sshServer = new Server({
                     });
                     stream.on('close', () => {
                         state.stream = null;
-                        state.guestConnectionId = null;
+                        state.guestShare = null;
                         console.log('[-] Guest shell session closed');
                     });
                     stream.on('error', () => { try { stream.destroy(); } catch {} });
@@ -296,11 +284,7 @@ export const sshServer = new Server({
                     stream.end();
                 };
 
-                // 清屏并设置初始状态
-                stream.write('\x1b[2J\x1b[H');
-                stream.write('Command mode - click tab, 0=settings, number=switch connection, l=list, :alias <name>=rename, q=quit\r\n');
-                stream.write('\x1b[r'); // Initial full scroll region for command mode
-                state.drawBottomBar();
+                state.showCommandMode();
 
                 const executeAdminCommand = (cmd: string) => {
                     audit('events', 'admin.command', { account: state.account, connectionId: state.selectedId, cmd });
@@ -318,36 +302,22 @@ export const sshServer = new Server({
                                 break;
                             }
                             const rawLocal = parseInt(fwdArgs[1]);
-                            const isManual = !isNaN(rawLocal);
                             const connId = state.selectedId;
-                            if (isManual) {
-                                if (rawLocal < 1 || rawLocal > 65535) {
-                                    state.statusMessage = 'Error: local port must be between 1 and 65535';
-                                    break;
-                                }
-                                registerTunnel(connId, remotePort, rawLocal)
-                                    .then(() => {
-                                        state.statusMessage = `[+] Tunnel: 0.0.0.0:${rawLocal} -> target:${remotePort}`;
-                                        state.drawBottomBar();
-                                    })
-                                    .catch((e: Error) => {
-                                        state.statusMessage = `[-] Failed: ${e.message}`;
-                                        state.drawBottomBar();
-                                    });
-                            } else {
-                                findAvailablePort(10000 + remotePort)
-                                    .then((localPort) =>
-                                        registerTunnel(connId, remotePort, localPort).then(() => localPort),
-                                    )
-                                    .then((localPort) => {
-                                        state.statusMessage = `[+] Tunnel: 0.0.0.0:${localPort} -> target:${remotePort}`;
-                                        state.drawBottomBar();
-                                    })
-                                    .catch((e: Error) => {
-                                        state.statusMessage = `[-] Failed: ${e.message}`;
-                                        state.drawBottomBar();
-                                    });
+                            if (rawLocal < 1 || rawLocal > 65535) {
+                                state.statusMessage = 'Error: local port must be between 1 and 65535';
+                                break;
                             }
+                            registerTunnel(state.account, connId, remotePort, isNaN(rawLocal) ? undefined : rawLocal)
+                                .then((localPort) => {
+                                    if (!canAccessTarget(state.account, connId)) return;
+                                    state.statusMessage = `[+] Tunnel: 0.0.0.0:${localPort} -> target:${remotePort}`;
+                                    state.drawBottomBar();
+                                })
+                                .catch((e: Error) => {
+                                    if (!canAccessTarget(state.account, connId)) return;
+                                    state.statusMessage = `[-] Failed: ${e.message}`;
+                                    state.drawBottomBar();
+                                });
                             break;
                         }
                         case 'unfwd': {
@@ -365,10 +335,11 @@ export const sshServer = new Server({
                             break;
                         }
                         case 'tunnels': {
-                            if (activeTunnels.size === 0) {
+                            const tunnels = visibleTcpTunnels(state.account);
+                            if (tunnels.length === 0) {
                                 stream.write('No active tunnels\r\n');
                             } else {
-                                activeTunnels.forEach((t) => {
+                                tunnels.forEach((t) => {
                                     stream.write(`  ${t.connectionId}:${t.remotePort} -> 127.0.0.1:${t.localPort}\r\n`);
                                 });
                             }
@@ -384,7 +355,7 @@ export const sshServer = new Server({
                                 state.statusMessage = 'Usage: share <ro|rw>';
                                 break;
                             }
-                            const token = createShare(state.selectedId, permission);
+                            const token = createShare(state.account, state.selectedId, permission);
                             stream.write(`\r\nShare token (${permission === 'ro' ? 'read-only' : 'read-write'}): ${token}\r\n`);
                             setImmediate(() => stream.write('\x1b[?1000l\x1b[?1006l'));
                             state.statusMessage = 'Share token printed above; mouse select enabled';
@@ -404,16 +375,14 @@ export const sshServer = new Server({
                             if (!aliasArg) {
                                 if (connInfo.alias) {
                                     state.statusMessage = `[-] Cleared alias "${connInfo.alias}" for ${state.selectedId}`;
-                                    connInfo.alias = '';
-                                    setAlias(connInfo.clientId, '');
+                                    setAlias(connInfo, '');
                                 } else {
                                     state.statusMessage = 'Usage: alias <name>  (set an alias for the selected connection)';
                                 }
                             } else {
-                                connInfo.alias = aliasArg;
-                                setAlias(connInfo.clientId, aliasArg);
                                 const note = connInfo.clientId ? '' : ' (in-memory only)';
                                 state.statusMessage = `[+] Alias set: ${state.selectedId} -> ${aliasArg}${note}`;
+                                setAlias(connInfo, aliasArg);
                             }
                             break;
                         }
@@ -431,7 +400,7 @@ export const sshServer = new Server({
                         state.drawBottomBar();
                         return;
                     }
-                    if (!canAccess(state, id)) {
+                    if (!canAccessTarget(state.account, id)) {
                         state.statusMessage = 'Access denied';
                         state.drawBottomBar();
                         return;
@@ -492,6 +461,10 @@ export const sshServer = new Server({
                 };
 
                 stream.on('data', (data: Buffer) => {
+                    if (state.selectedId && !canAccessTarget(state.account, state.selectedId)) {
+                        state.showCommandMode();
+                        return;
+                    }
                     let inputData = data;
                     let input = inputData.toString();
                     // New input clears the previous one-shot status message.

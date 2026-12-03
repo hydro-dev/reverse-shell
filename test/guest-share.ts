@@ -81,7 +81,7 @@ async function main() {
     activeConnections.set('other-target', new ConnectionInfo(otherSocket, '', ''));
 
     try {
-        const readOnlyToken = createShare('target', 'ro');
+        const readOnlyToken = createShare('root', 'target', 'ro');
         const readOnly = await connectGuest(address.port);
         const prompt = await waitForOutput(readOnly.stream, 'Share token:');
         assert.ok(!prompt.includes('Command mode'));
@@ -112,7 +112,7 @@ async function main() {
         assert.equal(target.cols, 80);
         await closeClient(readOnly.client);
 
-        const readWriteToken = createShare('target', 'rw');
+        const readWriteToken = createShare('root', 'target', 'rw');
         const readWrite = await connectGuest(address.port);
         const readWriteReady = waitForOutput(readWrite.stream, 'Shared terminal: read-write');
         readWrite.stream.write(`\x1b[200~${readWriteToken}\x1b[201~\r`);

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import * as http from 'node:http';
 import * as net from 'node:net';
 
 async function findFreePort(): Promise<number> {
@@ -99,6 +100,40 @@ async function main() {
         assert.match(kaLog, /GET \/b HTTP/, 'second keep-alive request not logged');
         unregisterWebTunnels(kaClient);
         kaBackend.close();
+    }
+
+    const secondSite = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on('data', (chunk) => chunks.push(chunk));
+        req.on('end', () => res.end(`second ${req.headers.host} ${Buffer.concat(chunks)}`));
+    });
+    secondSite.listen(0, '127.0.0.1');
+    await once(secondSite, 'listening');
+    const site = secondSite.address();
+    assert.ok(site && typeof site !== 'string');
+    const secondSub = registerWebTunnel(fakeClient, '127.0.0.1', site.port);
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+    const request = (host: string, chunks: string[] = []) => new Promise<{ body: string; reused: boolean }>((resolve, reject) => {
+        const req = http.request({ host: '127.0.0.1', port: httpPort, agent, headers: { host }, method: chunks.length ? 'POST' : 'GET' }, (res) => {
+            let body = '';
+            res.setEncoding('utf8');
+            res.on('data', (chunk) => { body += chunk; });
+            res.on('end', () => resolve({ body, reused: req.reusedSocket }));
+            res.on('error', reject);
+        }).on('error', reject);
+        for (const chunk of chunks) req.write(chunk);
+        req.end();
+    });
+    try {
+        assert.equal((await request(`${sub}.tunn.example.com`)).body, `${sub}.tunn.example.com`);
+        assert.deepEqual(await request(`${secondSub}.tunn.example.com`, ['hello', ' world']), {
+            body: `second ${secondSub}.tunn.example.com hello world`, reused: true,
+        });
+        assert.match(await get(`${sub}.another.example.com`), /^HTTP\/1\.1 404/);
+    } finally {
+        agent.destroy();
+        secondSite.close();
+        unregisterWebTunnels(fakeClient, site.port);
     }
 
     // Rename: routing follows the new subdomain, old one 404s, invalid names rejected.

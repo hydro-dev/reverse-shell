@@ -2,7 +2,8 @@ import { createHash, randomBytes } from 'crypto';
 
 export type SharePermission = 'ro' | 'rw';
 
-type Share = {
+export type Share = {
+    issuer: string;
     connectionId: string;
     permission: SharePermission;
 };
@@ -26,9 +27,9 @@ function createToken() {
     return token;
 }
 
-export function createShare(connectionId: string, permission: SharePermission): string {
+export function createShare(issuer: string, connectionId: string, permission: SharePermission): string {
     const token = createToken();
-    shares.set(digest(token), { connectionId, permission });
+    shares.set(digest(token), { issuer, connectionId, permission });
     return token;
 }
 
@@ -39,5 +40,11 @@ export function lookupShare(token: string): Share | null {
 export function revokeSharesForConnection(connectionId: string) {
     for (const [tokenDigest, share] of shares) {
         if (share.connectionId === connectionId) shares.delete(tokenDigest);
+    }
+}
+
+export function revokeUnauthorizedShares(canAccess: (account: string, connectionId: string) => boolean) {
+    for (const [tokenDigest, share] of shares) {
+        if (!canAccess(share.issuer, share.connectionId)) shares.delete(tokenDigest);
     }
 }

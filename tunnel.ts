@@ -1,5 +1,6 @@
 import * as net from 'net';
-import { activeConnections, serverIp, writeSocketSafe } from './state';
+import type { Duplex } from 'stream';
+import { accessEvents, activeConnections, canAccessTarget, serverIp, writeSocketSafe } from './state';
 import { audit } from './audit';
 
 export const TUNNEL_SERVER_PORT = process.env.TUNNEL_PORT ? parseInt(process.env.TUNNEL_PORT, 10) : 13337;
@@ -11,18 +12,39 @@ interface TunnelEntry {
 }
 
 export interface LocalTunnel {
-    server: net.Server;
+    account: string;
     localPort: number;
     connectionId: string;
     remotePort: number;
+    stop(): void;
+}
+
+interface Forward {
+    account: string;
+    connectionId: string;
+    listener?: LocalTunnel;
+    pending: boolean;
+    stop(): void;
 }
 
 const waitingTargetSockets: TunnelEntry[] = [];
 export const activeTunnels = new Map<string, LocalTunnel>();
-// In-flight reverse-tunnel acquisitions (e.g. SSH direct-tcpip / ProxyJump) that have not
-// registered a persistent net.Server in activeTunnels but should still be accepted by the
-// tunnel server when the target reconnects.
-export const expectedSockets = new Set<string>();
+const pendingTunnels = new Map<string, LocalTunnel>();
+const forwards = new Map<string, Set<Forward>>();
+
+function expectsTargetSocket(key: string) {
+    if (activeTunnels.has(key)) return true;
+    for (const forward of forwards.get(key) ?? []) {
+        if (forward.pending) return true;
+    }
+    return false;
+}
+
+function discardUnusedTargets(connectionId: string, remotePort: number) {
+    if (expectsTargetSocket(`${connectionId}:${remotePort}`)) return;
+    let targetSocket: net.Socket | null;
+    while ((targetSocket = popWaitingSocket(connectionId, remotePort))) targetSocket.destroy();
+}
 
 const tunnelServer = net.createServer((targetSocket) => {
     console.log(`[tunnel] target connected from ${targetSocket.remoteAddress}:${targetSocket.remotePort}`);
@@ -59,7 +81,7 @@ const tunnelServer = net.createServer((targetSocket) => {
         const connectionId = parts[1];
         const remotePort = parseInt(parts[2]);
 
-        if (!activeTunnels.has(`${connectionId}:${remotePort}`) && !expectedSockets.has(`${connectionId}:${remotePort}`)) {
+        if (!expectsTargetSocket(`${connectionId}:${remotePort}`)) {
             console.log(`[tunnel] no active tunnel for ${connectionId}:${remotePort}`);
             targetSocket.destroy();
             return;
@@ -100,24 +122,68 @@ function popWaitingSocket(connectionId: string, remotePort: number): net.Socket 
     return entry.targetSocket;
 }
 
-function bridge(a: net.Socket, b: net.Socket) {
-    a.pipe(b);
-    b.pipe(a);
-    const destroy = () => { try { a.destroy(); } catch {} try { b.destroy(); } catch {} };
-    a.on('close', destroy);
-    b.on('close', destroy);
-    a.on('error', destroy);
-    b.on('error', destroy);
+export function forwardToTarget(source: Duplex, account: string, connectionId: string, remotePort: number, listener?: LocalTunnel) {
+    const key = `${connectionId}:${remotePort}`;
+    let entries = forwards.get(key);
+    if (!entries) forwards.set(key, entries = new Set());
+    const active = entries;
+    let timer: NodeJS.Timeout | undefined;
+    let target: net.Socket | null = null;
+    const forward: Forward = {
+        account, connectionId, listener, pending: true,
+        stop() {
+            if (!active.delete(forward)) return;
+            if (!active.size) forwards.delete(key);
+            clearTimeout(timer);
+            if (target) {
+                source.unpipe(target);
+                target.unpipe(source);
+                target.destroy();
+            }
+            try { source.destroy(); } catch {}
+            discardUnusedTargets(connectionId, remotePort);
+        },
+    };
+    active.add(forward);
+    source.on('error', forward.stop);
+    source.once('close', forward.stop);
+
+    const tryAcquire = (left: number) => {
+        if (!active.has(forward)) return;
+        if (source.destroyed || !canAccessTarget(account, connectionId)) return forward.stop();
+        target = popWaitingSocket(connectionId, remotePort);
+        if (target) {
+            forward.pending = false;
+            target.on('error', forward.stop);
+            target.once('close', forward.stop);
+            source.pipe(target);
+            target.pipe(source);
+            if (listener) {
+                console.log(`[tunnel] bridged ${key}`);
+                requestTargetTunnel(connectionId, remotePort);
+            } else discardUnusedTargets(connectionId, remotePort);
+            return;
+        }
+        if (left <= 0) {
+            console.log(listener
+                ? `[tunnel] bridge timeout ${key}, no target socket arrived`
+                : `[tcpip] failed ${key}: target socket timeout`);
+            return forward.stop();
+        }
+        requestTargetTunnel(connectionId, remotePort);
+        timer = setTimeout(() => tryAcquire(left - 1), 200);
+    };
+    tryAcquire(listener ? 25 : 30);
 }
 
-export function requestTargetTunnel(connectionId: string, remotePort: number) {
+function requestTargetTunnel(connectionId: string, remotePort: number) {
     const connInfo = activeConnections.get(connectionId);
     if (!connInfo) { console.log(`[tunnel] requestTargetTunnel: no connection ${connectionId}`); return; }
     console.log(`[tunnel] requesting client tunnel: remote=${remotePort} server=${serverIp}:${TUNNEL_SERVER_PORT} conn=${connectionId}`);
     writeSocketSafe(connInfo.socket, `\x1b[9;${remotePort};${TUNNEL_SERVER_PORT};${serverIp};${connectionId}t`);
 }
 
-export function findAvailablePort(start: number): Promise<number> {
+function findAvailablePort(start: number): Promise<number> {
     const port = start > 65535 ? 40000 : start;
     return new Promise((resolve, reject) => {
         const probe = net.createServer();
@@ -134,84 +200,80 @@ export function findAvailablePort(start: number): Promise<number> {
     });
 }
 
-export function registerTunnel(
-    connectionId: string,
-    remotePort: number,
-    localPort: number,
-): Promise<void> {
+export function registerTunnel(account: string, connectionId: string, remotePort: number, port?: number): Promise<number> {
     const key = `${connectionId}:${remotePort}`;
-    if (activeTunnels.has(key)) {
+    if (!canAccessTarget(account, connectionId)) return Promise.reject(new Error('Access denied'));
+    if (activeTunnels.has(key) || pendingTunnels.has(key)) {
         return Promise.reject(new Error(`Tunnel ${key} already active`));
     }
 
-    const bindHost = '0.0.0.0';
-
     return new Promise((resolve, reject) => {
         const localServer = net.createServer((localSocket) => {
-            // Guard the bridge-acquisition window: a reset here before bridge() attaches its
-            // own handler would otherwise crash the daemon.
-            localSocket.on('error', () => { try { localSocket.destroy(); } catch {} });
-            console.log(`[tunnel] local connection on port ${localPort} for ${connectionId}:${remotePort}`);
+            if (activeTunnels.get(key) !== tunnel || !canAccessTarget(account, connectionId)) {
+                localSocket.destroy();
+                return;
+            }
+            const { localPort } = tunnel;
+            console.log(`[tunnel] local connection on port ${localPort} for ${key}`);
             audit('tunnel', 'local.connection', { connectionId, remotePort, localPort, remoteAddress: localSocket.remoteAddress });
-            const tryBridge = (attempts: number) => {
-                const ts = popWaitingSocket(connectionId, remotePort);
-                if (ts) {
-                    console.log(`[tunnel] bridged ${connectionId}:${remotePort}`);
-                    bridge(localSocket, ts);
-                    requestTargetTunnel(connectionId, remotePort);
-                    return;
-                }
-                if (attempts <= 0) {
-                    console.log(`[tunnel] bridge timeout ${connectionId}:${remotePort}, no target socket arrived`);
-                    localSocket.destroy();
-                    return;
-                }
-                requestTargetTunnel(connectionId, remotePort);
-                setTimeout(() => tryBridge(attempts - 1), 200);
-            };
-            tryBridge(25);
+            forwardToTarget(localSocket, account, connectionId, remotePort, tunnel);
         });
-
-        localServer.listen(localPort, bindHost, () => {
-            activeTunnels.set(key, { server: localServer, localPort, connectionId, remotePort });
-            audit('tunnel', 'registered', { connectionId, remotePort, localPort });
-            resolve();
-        });
-
-        localServer.on('error', reject);
+        const tunnel: LocalTunnel = {
+            account, connectionId, remotePort, localPort: 0,
+            stop() {
+                if (pendingTunnels.get(key) !== tunnel && activeTunnels.get(key) !== tunnel) return;
+                const wasActive = activeTunnels.delete(key);
+                pendingTunnels.delete(key);
+                localServer.close();
+                for (const forward of forwards.get(key) ?? []) {
+                    if (forward.listener === tunnel) forward.stop();
+                }
+                discardUnusedTargets(connectionId, remotePort);
+                if (wasActive) audit('tunnel', 'unregistered', { connectionId, remotePort });
+                else reject(new Error('Tunnel registration cancelled'));
+            },
+        };
+        pendingTunnels.set(key, tunnel);
+        const fail = (err: Error) => {
+            if (pendingTunnels.get(key) !== tunnel && activeTunnels.get(key) !== tunnel) return;
+            reject(err);
+            tunnel.stop();
+        };
+        localServer.on('error', fail);
+        (port === undefined ? findAvailablePort(10000 + remotePort) : Promise.resolve(port)).then((localPort) => {
+            if (pendingTunnels.get(key) !== tunnel) return;
+            if (!canAccessTarget(account, connectionId)) return tunnel.stop();
+            localServer.listen(localPort, '0.0.0.0', () => {
+                if (pendingTunnels.get(key) !== tunnel) return;
+                if (!canAccessTarget(account, connectionId)) return tunnel.stop();
+                tunnel.localPort = (localServer.address() as net.AddressInfo).port;
+                pendingTunnels.delete(key);
+                activeTunnels.set(key, tunnel);
+                audit('tunnel', 'registered', { connectionId, remotePort, localPort: tunnel.localPort });
+                resolve(tunnel.localPort);
+            });
+        }).catch(fail);
     });
 }
 
 export function unregisterTunnel(connectionId: string, remotePort: number) {
     const key = `${connectionId}:${remotePort}`;
-    const tunnel = activeTunnels.get(key);
-    if (!tunnel) return;
-    tunnel.server.close();
-    activeTunnels.delete(key);
-    audit('tunnel', 'unregistered', { connectionId, remotePort });
-    waitingTargetSockets
-        .filter((e) => e.connectionId === connectionId && e.remotePort === remotePort)
-        .forEach((e) => e.targetSocket.destroy());
+    (activeTunnels.get(key) ?? pendingTunnels.get(key))?.stop();
 }
 
-// Acquire a raw TCP socket to remotePort on the target host (connectionId) via the reverse
-// tunnel protocol, without standing up a persistent net.Server. Used by SSH direct-tcpip
-// (ssh -J / ProxyJump) to bridge an incoming channel straight to a target service.
-export function requestTargetSocket(connectionId: string, remotePort: number, attempts = 30): Promise<net.Socket> {
-    const key = `${connectionId}:${remotePort}`;
-    if (!activeConnections.has(connectionId)) {
-        return Promise.reject(new Error(`no connection ${connectionId}`));
-    }
-    return new Promise((resolve, reject) => {
-        expectedSockets.add(key);
-        const done = (fn: () => void) => { expectedSockets.delete(key); fn(); };
-        const tryAcquire = (left: number) => {
-            const ts = popWaitingSocket(connectionId, remotePort);
-            if (ts) return done(() => resolve(ts));
-            if (left <= 0) return done(() => reject(new Error('target socket timeout')));
-            requestTargetTunnel(connectionId, remotePort);
-            setTimeout(() => tryAcquire(left - 1), 200);
-        };
-        tryAcquire(attempts);
-    });
+export function visibleTcpTunnels(account: string) {
+    return [...activeTunnels.values()].filter(t => account === 'root' || canAccessTarget(account, t.connectionId));
 }
+
+accessEvents.on('change', () => {
+    for (const tunnels of [pendingTunnels, activeTunnels]) {
+        for (const tunnel of tunnels.values()) {
+            if (!canAccessTarget(tunnel.account, tunnel.connectionId)) tunnel.stop();
+        }
+    }
+    for (const entries of forwards.values()) {
+        for (const forward of entries) {
+            if (!canAccessTarget(forward.account, forward.connectionId)) forward.stop();
+        }
+    }
+});

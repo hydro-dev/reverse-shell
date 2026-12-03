@@ -5,7 +5,7 @@ import './webtunnel';
 import * as net from 'net';
 import fs from 'fs';
 import path from 'path';
-import { activeConnections, activeSSHConnections, aliasesByClientId, ConnectionInfo, resetGuestSessionsForConnection, serverIp, writeSocketSafe } from './state';
+import { activeConnections, activeSSHConnections, aliasesByClientId, canAccessTarget, ConnectionInfo, resetGuestSessionsForConnection, serverIp, writeSocketSafe } from './state';
 import { revokeSharesForConnection } from './share';
 import { audit } from './audit';
 
@@ -153,7 +153,11 @@ function attachSocket(connectionId: string, info: ConnectionInfo, socket: net.So
         console.log(`[${connectionId}] ${data.toString('hex')}`);
         audit('shell', 'rx', { connectionId, hex: data.toString('hex') });
         activeSSHConnections.forEach((sshConn) => {
-            if ((sshConn.selectedId === connectionId || sshConn.guestConnectionId === connectionId) && sshConn.stream) {
+            const share = sshConn.guestShare;
+            const account = sshConn.isGuest
+                ? (share?.connectionId === connectionId ? share.issuer : '')
+                : (sshConn.selectedId === connectionId ? sshConn.account : '');
+            if (sshConn.stream && account && canAccessTarget(account, connectionId)) {
                 sshConn.stream.write(data);
                 if (sshConn.isGuest || data.toString().includes('\x1b[2J')) {
                     sshConn.drawBottomBar();
@@ -288,7 +292,7 @@ reverseShellServer.on('connection', (socket) => {
                 existing.socket = socket;
                 attachSocket(clientId, existing, socket);
                 for (const [, sshState] of activeSSHConnections) {
-                    if (sshState.selectedId !== clientId) continue;
+                    if (sshState.selectedId !== clientId || !canAccessTarget(sshState.account, clientId)) continue;
                     sshState.stream?.write('\r\n[reconnected]\r\n');
                     if (sshState.rows && sshState.cols) {
                         existing.terminal.resize(sshState.cols, sshState.rows - 1);

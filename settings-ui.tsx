@@ -2,8 +2,8 @@ import React, { useEffect, useState } from 'react';
 import { Box, Text, useInput } from 'ink';
 import type { SSHConnection } from './state';
 import { mountInk, type InkSession } from './ink-runtime';
-import { activeTunnels } from './tunnel';
-import { webTunnelEvents, webTunnelStatsAll, type WebTunnelStats } from './webtunnel';
+import { visibleTcpTunnels } from './tunnel';
+import { visibleWebTunnels, webTunnelEvents } from './webtunnel';
 
 // Settings panel rendered with Ink on the shared ssh2-channel runtime,
 // replacing the hand-drawn escape-sequence box in state.ts. Structured as a
@@ -45,8 +45,8 @@ const SettingsApp: React.FC<SettingsAppProps> = ({ account, onClose, onQuit, onD
         // shortcut: future permission-management items (rename, access lists) go here
     });
 
-    const webStats: WebTunnelStats[] = webTunnelStatsAll();
-    const tcpTunnels = [...activeTunnels.values()];
+    const webStats = visibleWebTunnels(account);
+    const tcpTunnels = visibleTcpTunnels(account);
 
     return (
         <Box flexDirection="column">
@@ -111,11 +111,7 @@ export function startSettingsPanel(state: SSHConnection, { onQuit, onDigit }: Se
 
 function closeSettingsPanel(state: SSHConnection) {
     stopSettingsPanel(state);
-    state.settingsPanel = false;
-    state.commandMode = true;
-    state.stream?.write('\x1b[2J\x1b[H\x1b[r');
-    state.drawBottomBar();
-    state.stream?.write('Command mode - click tab, 0=settings, number=switch connection, l=list, :alias <name>=rename, q=quit\r\n');
+    state.showCommandMode();
 }
 
 function stopSettingsPanel(state: SSHConnection) {
@@ -123,6 +119,10 @@ function stopSettingsPanel(state: SSHConnection) {
     if (!session) return;
     sessions.delete(state);
     session.unmount();
+}
+
+export function refreshSettingsPanel(state: SSHConnection) {
+    sessions.get(state)?.rerender();
 }
 
 export function resizeSettingsPanel(state: SSHConnection, rows: number, cols: number) {

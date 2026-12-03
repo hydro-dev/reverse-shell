@@ -1,4 +1,5 @@
 import { Socket } from 'net';
+import { EventEmitter } from 'events';
 import { Connection } from 'ssh2';
 import { Terminal } from '@xterm/headless';
 import { SerializeAddon } from '@xterm/addon-serialize';
@@ -6,8 +7,11 @@ import { networkInterfaces, homedir } from 'os';
 import { get } from 'https';
 import fs from 'fs';
 import path from 'path';
-import type { SharePermission } from './share';
+import type { Share } from './share';
 import { accounts } from './accounts';
+
+export const accessEvents = new EventEmitter();
+accounts.on('reload', () => accessEvents.emit('change'));
 
 const PRIVATE_RE = [
     /^10\./,
@@ -70,17 +74,19 @@ export function loadAliases() {
     }
 }
 
-export function setAlias(clientId: string, alias: string) {
-    if (!clientId) return;
-    if (alias) aliasesByClientId.set(clientId, alias);
-    else aliasesByClientId.delete(clientId);
-    try {
-        const obj: Record<string, string> = {};
-        for (const [k, v] of aliasesByClientId) obj[k] = v;
-        fs.writeFileSync(aliasesPath, JSON.stringify(obj, null, 2));
-    } catch (e: any) {
-        console.error(`[!] Failed to save aliases: ${e.message}`);
+export function setAlias(info: ConnectionInfo, alias: string) {
+    if (info.alias === alias) return;
+    info.alias = alias;
+    if (info.clientId) {
+        if (alias) aliasesByClientId.set(info.clientId, alias);
+        else aliasesByClientId.delete(info.clientId);
+        try {
+            fs.writeFileSync(aliasesPath, JSON.stringify(Object.fromEntries(aliasesByClientId), null, 2));
+        } catch (e: any) {
+            console.error(`[!] Failed to save aliases: ${e.message}`);
+        }
     }
+    accessEvents.emit('change');
 }
 
 loadAliases();
@@ -116,8 +122,7 @@ export class SSHConnection {
     // localhost.run mode: this SSH connection came to forward ports (ssh -R); the
     // session screen is rendered by tunnel-ui.ts instead of the management UI.
     webTunnelMode: boolean = false;
-    guestConnectionId: string | null = null;
-    guestPermission: SharePermission | null = null;
+    guestShare: Share | null = null;
     guestTokenInput: string = '';
     guestTokenError: string = '';
     private panelHitAreas: PanelHitArea[] = [];
@@ -153,8 +158,7 @@ export class SSHConnection {
 
     resetGuestShare() {
         if (!this.isGuest) return;
-        this.guestConnectionId = null;
-        this.guestPermission = null;
+        this.guestShare = null;
         this.guestTokenInput = '';
         this.guestTokenError = '';
         this.renderGuestTokenPrompt();
@@ -196,9 +200,19 @@ export class SSHConnection {
     }
 
     showSettingsPanel() {
-        // Rendering is delegated to settings-ui.tsx (Ink); this resets panel state.
-        this.selectedId = null;
+        this.resetManagementState();
         this.settingsPanel = true;
+    }
+
+    showCommandMode() {
+        this.resetManagementState();
+        this.settingsPanel = false;
+        this.stream?.write('\x1b[2J\x1b[H\x1b[rCommand mode - click tab, 0=settings, number=switch connection, l=list, :alias <name>=rename, q=quit\r\n');
+        this.drawBottomBar();
+    }
+
+    private resetManagementState() {
+        this.selectedId = null;
         this.listPanel = false;
         this.commandMode = true;
         this.commandInputMode = false;
@@ -213,8 +227,8 @@ export class SSHConnection {
         this.panelHitAreas = [];
 
         if (this.isGuest) {
-            if (!this.guestConnectionId || !this.guestPermission) return;
-            this.writeStatusBar(`Shared terminal: ${this.guestPermission === 'ro' ? 'read-only' : 'read-write'}`, '44');
+            if (!this.guestShare) return;
+            this.writeStatusBar(`Shared terminal: ${this.guestShare.permission === 'ro' ? 'read-only' : 'read-write'}`, '44');
             return;
         }
 
@@ -377,16 +391,17 @@ export class ConnectionInfo {
 export const activeConnections = new Map<string, ConnectionInfo>();
 export const activeSSHConnections = new Map<Connection, SSHConnection>();
 
-// Connections an account may see/operate. root (account === 'root') sees all.
+export function canAccessTarget(account: string, connectionId: string): boolean {
+    const info = activeConnections.get(connectionId);
+    return !!info && accounts.isEnabled(account) && accounts.canAccess(account, connectionId, info.alias);
+}
+
 export function visibleConnections(account: string): Array<[string, ConnectionInfo]> {
-    if (account === 'root') return [...activeConnections];
-    if (!account) return [];
-    return [...activeConnections].filter(([id, info]) =>
-        accounts.canAccess(account, id, info.alias));
+    return [...activeConnections].filter(([id]) => canAccessTarget(account, id));
 }
 
 export const resetGuestSessionsForConnection = (connectionId: string) => {
     activeSSHConnections.forEach((sshState) => {
-        if (sshState.guestConnectionId === connectionId) sshState.resetGuestShare();
+        if (sshState.guestShare?.connectionId === connectionId) sshState.resetGuestShare();
     });
 };

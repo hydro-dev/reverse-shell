@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
+import * as http from 'node:http';
 import * as net from 'net';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -40,11 +42,21 @@ async function main() {
     // AuthorizedKeysStore polls the file every 500ms + 100ms debounce; wait for the reload.
     await new Promise((r) => setTimeout(r, 1200));
 
-    // Backend service behind the ssh client.
-    const backend = net.createServer((s) => {
-        s.on('data', (req: Buffer) => {
-            const host = /host:\s*([^\r\n]+)/i.exec(req.toString('binary'))?.[1] ?? '';
-            s.end(`HTTP/1.1 200 OK\r\nContent-Length: ${host.length}\r\nConnection: close\r\n\r\n${host}`);
+    // 真实 SSH 通道承载普通 HTTP 和 WebSocket。
+    const wsKey = Buffer.alloc(16, 7).toString('base64');
+    const wsAccept = createHash('sha1').update(wsKey + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+    const greeting = Buffer.from([0x81, 2, 0x6f, 0x6b]);
+    const ping = Buffer.from([0x89, 0x80, 1, 2, 3, 4]);
+    const pong = Buffer.from([0x8a, 0]);
+    const backend = http.createServer((req, res) => res.end(req.headers.host));
+    backend.on('upgrade', (req, socket) => {
+        if (req.headers['sec-websocket-key'] !== wsKey) { socket.destroy(); return; }
+        const head = `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${wsAccept}\r\n\r\n`;
+        socket.write(Buffer.concat([Buffer.from(head), greeting]));
+        let received = Buffer.alloc(0);
+        socket.on('data', (chunk) => {
+            received = Buffer.concat([received, chunk]);
+            if (received.equals(ping)) socket.write(pong);
         });
     });
     const backendPort = await findFreePort();
@@ -87,6 +99,28 @@ async function main() {
     const ok = await get(`${sub}.tunn.example.com`);
     assert.match(ok, /^HTTP\/1.1 200/);
     assert.ok(ok.endsWith(`${sub}.tunn.example.com`), `host passthrough failed: ${ok}`);
+
+    const frames = await new Promise<Buffer>((resolve, reject) => {
+        http.get({ host: '127.0.0.1', port: httpPort, path: '/ws', headers: {
+            host: `${sub}.tunn.example.com`, connection: 'Upgrade', upgrade: 'websocket',
+            'sec-websocket-key': wsKey, 'sec-websocket-version': '13',
+        } }, (res) => reject(new Error(`WebSocket 预期 101，实际 ${res.statusCode}`)))
+            .on('error', reject)
+            .on('upgrade', (res, socket, head) => {
+                if (res.statusCode !== 101 || res.headers['sec-websocket-accept'] !== wsAccept) {
+                    socket.destroy();
+                    return reject(new Error('WebSocket 响应无效'));
+                }
+                let data = head;
+                socket.on('data', (chunk) => {
+                    data = Buffer.concat([data, chunk]);
+                    if (data.length >= greeting.length + pong.length) { resolve(data); socket.destroy(); }
+                });
+                socket.on('error', reject);
+                socket.write(ping);
+            });
+    });
+    assert.deepEqual(frames, Buffer.concat([greeting, pong]));
 
     // Tunnel-only session: shell shows just URLs + request log, no management UI.
     // One shell at a time (openssh never opens two interactive shells per connection);

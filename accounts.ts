@@ -1,4 +1,5 @@
 import fs from 'fs';
+import { EventEmitter } from 'events';
 import type { Stats } from 'fs';
 import path from 'path';
 import { homedir } from 'os';
@@ -16,7 +17,7 @@ export type AccountConfig = {
 //   "alice": { "keys": ["ssh-ed25519 AAAA... comment"], "servers": ["web01", "client-id"] }
 // }
 // root is implicit: its keys come from authorized_keys (plus any "root" entry here).
-export class AccountsStore {
+export class AccountsStore extends EventEmitter {
     private accounts = new Map<string, AccountConfig>();
     private reloadTimer: NodeJS.Timeout | null = null;
     private watching = false;
@@ -24,7 +25,11 @@ export class AccountsStore {
     constructor(
         public readonly filePath: string,
         private readonly watchInterval = 500,
-    ) { }
+    ) { super(); }
+
+    isEnabled(username: string): boolean {
+        return username === 'root' || this.keysOf(username).length > 0;
+    }
 
     keysOf(username: string): ParsedKey[] {
         return this.accounts.get(username)?.keys ?? [];
@@ -39,7 +44,7 @@ export class AccountsStore {
     }
 
     reload(initial = false) {
-        let raw = '';
+        let raw = '{}';
         try {
             raw = fs.readFileSync(this.filePath, 'utf-8');
         } catch (e: any) {
@@ -52,7 +57,8 @@ export class AccountsStore {
         const next = new Map<string, AccountConfig>();
         let invalidCount = 0;
         try {
-            const obj = raw ? JSON.parse(raw) : {};
+            const obj = JSON.parse(raw);
+            if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error('Expected an accounts object');
             for (const [name, cfg] of Object.entries(obj as Record<string, any>)) {
                 if (!name || !cfg || typeof cfg !== 'object' || name === 'guest') continue;
                 const keys: ParsedKey[] = [];
@@ -78,6 +84,7 @@ export class AccountsStore {
         if (invalidCount > 0) {
             console.error(`[!] Ignored ${invalidCount} invalid key line(s) in ${this.filePath}`);
         }
+        this.emit('reload');
     }
 
     startWatching() {

@@ -28,18 +28,18 @@ async function main() {
     const state = new SSHConnection(fakeStream);
     state.rows = 24;
     state.cols = 80;
-    state.account = 'alice';
+    state.account = 'root';
     // Register one web tunnel and one fake TCP tunnel so the Tunnels block renders.
     const fakeClient = { _name: 'fake' } as any;
     registerWebTunnel(fakeClient, '127.0.0.1', 8080);
     activeTunnels.set('fake-conn:443', {
-        server: null as any, localPort: 10443, connectionId: 'fake-conn', remotePort: 443,
+        account: 'root', localPort: 10443, connectionId: 'fake-conn', remotePort: 443, stop() {},
     });
     startSettingsPanel(state, { onQuit: () => {}, onDigit: () => {} });
     await new Promise((r) => setTimeout(r, 300));
     const flat = stripAnsi(writes.join(''));
     assert.ok(flat.includes('Settings'), 'panel title rendered');
-    assert.ok(flat.includes('account: alice'), 'account rendered');
+    assert.ok(flat.includes('account: root'), 'account rendered');
     assert.ok(/web https:\/\/[a-z0-9]+\.tunn\.example\.com/.test(flat), 'web tunnel row rendered');
     assert.ok(flat.includes('tcp'), 'tcp tunnel section rendered');
     assert.ok(flat.includes('10443'), 'tcp tunnel local port rendered');
