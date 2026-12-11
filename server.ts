@@ -218,14 +218,22 @@ reverseShellServer.on('connection', (socket) => {
         if (headerBuf.length) socket.emit('data', headerBuf);
     };
 
-    // If no newline within 500ms, treat as legacy
+    // No data at all → wait up to 30s before treating as legacy (slow HELLO on bad links)
     const legacyTimer = setTimeout(() => {
         socket.off('data', onHeader);
         handleLegacy();
-    }, 1000);
+    }, 30000);
 
     const onHeader = (chunk: Buffer) => {
         headerBuf = Buffer.concat([headerBuf, chunk]);
+        // Data arrived: only a HELLO (possibly split) or an HTTP GET keeps waiting;
+        // anything else (e.g. a bash prompt) is legacy → decide fast
+        if (!/^HELLO |^GET |OLLEH/.test(headerBuf.toString('binary'))) {
+            clearTimeout(legacyTimer);
+            socket.off('data', onHeader);
+            handleLegacy();
+            return;
+        }
         // HTTP GET → serve the bootstrap script (curl ... | bash)
         if (/^GET /.test(headerBuf.toString('binary'))) {
             clearTimeout(legacyTimer);
