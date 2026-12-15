@@ -141,6 +141,7 @@ pid, master = new_shell()
 esc_pattern = re.compile(b'\x1b\[8;(\d+);(\d+)t')
 tunnel_pattern = re.compile(b'\x1b\[9;(\d+);(\d+);([\d.]+);([^\x1b]+?)t')
 PING_FRAME = b'\x1b[9199t'
+KILL_FRAME = b'\x1b[666t'  # server-requested permanent exit (delete connection)
 
 def run_session(conn):
     global pid, master
@@ -177,6 +178,18 @@ def run_session(conn):
                 break
             if not data:
                 break
+            if KILL_FRAME in data:
+                log('kill frame received, exiting permanently')
+                stop.set()
+                try:
+                    os.killpg(pid, 9)  # child is its own process group (setsid)
+                except Exception:
+                    pass
+                try:
+                    os.close(master)
+                except Exception:
+                    pass
+                os._exit(0)
             while True:
                 match = esc_pattern.search(data)
                 if not match: break

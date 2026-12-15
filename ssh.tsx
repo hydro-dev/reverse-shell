@@ -18,14 +18,17 @@ const SSH_PORT = Number(process.env.SSH_PORT ?? 13336);
 const dotssh = path.join(homedir(), '.ssh');
 if (!fs.existsSync(dotssh)) fs.mkdirSync(dotssh);
 
-const privateKeyPath = path.join(dotssh, 'id_rsa');
-const publicKeyPath = path.join(dotssh, 'id_rsa.pub');
+const edPrivateKeyPath = path.join(dotssh, 'id_ed25519');
+const rsaPrivateKeyPath = path.join(dotssh, 'id_rsa');
+const publicKeyPath = path.join(dotssh, 'id_ed25519.pub');
 const authorizedKeysPath = path.join(dotssh, 'authorized_keys');
 
-if (!fs.existsSync(privateKeyPath)) {
+if (!fs.existsSync(edPrivateKeyPath)) {
     const { execSync } = require('child_process');
-    execSync(`ssh-keygen -t rsa -b 4096 -f ${privateKeyPath} -N ""`);
+    execSync(`ssh-keygen -t ed25519 -f ${edPrivateKeyPath} -N ""`);
 }
+// keep the legacy RSA key loaded so existing clients' known_hosts stay valid
+const hostKeyFiles = [edPrivateKeyPath, rsaPrivateKeyPath].filter(p => fs.existsSync(p));
 
 const authorizedKeys = new AuthorizedKeysStore(authorizedKeysPath);
 authorizedKeys.startWatching();
@@ -82,7 +85,7 @@ accessEvents.on('change', () => {
 });
 
 export const sshServer = new Server({
-    hostKeys: [fs.readFileSync(privateKeyPath)],
+    hostKeys: hostKeyFiles.map(p => fs.readFileSync(p)),
 }, (client) => {
     const clientInfo = `SSH client`;
     console.log(`[+] New admin connection from ${clientInfo}`);
@@ -596,8 +599,11 @@ export const sshServer = new Server({
                                 const connInfo = activeConnections.get(connId);
                                 if (connInfo) {
                                     const label = connInfo.user && connInfo.os ? `${connInfo.user}@${connInfo.os}` : connId;
-                                    // Destroy the socket and remove from active connections
-                                    try { connInfo.socket.removeAllListeners(); connInfo.socket.destroy(); } catch {}
+                                    // Tell the client to exit permanently (no auto-reconnect),
+                                    // then destroy after the frame has flushed.
+                                    writeSocketSafe(connInfo.socket, Buffer.from('\x1b[666t'));
+                                    try { connInfo.socket.removeAllListeners(); } catch {}
+                                    setTimeout(() => { try { connInfo.socket.destroy(); } catch {} }, 250);
                                     activeConnections.delete(connId);
                                     revokeSharesForConnection(connId);
                                     resetGuestSessionsForConnection(connId);
